@@ -146,6 +146,7 @@ function normalizeCustomers(customers: Customer[]): Customer[] {
       name: defaultCust.name || BASE_DEFAULT_CUSTOMER.name,
       identification: '000000000',
       identificationType: '01',
+      email: defaultCust.email || 'saborcervantes@gmail.com',
       fiscalCondition: 'Consumidor Final'
     };
   }
