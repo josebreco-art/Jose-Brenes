@@ -168,13 +168,18 @@ export const Header: React.FC<HeaderProps> = ({
         
         {/* Left: Brand Mini-Badge & Navigation Tabs */}
         <div className="flex items-center gap-2 overflow-x-auto scrollbar-none">
-          {/* Compact Mini Brand Logo */}
-          <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-amber-900/60 border border-amber-800 shrink-0">
+          {/* Compact Mini Brand Logo / Home Button */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('pos')}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-900/60 hover:bg-amber-800 border border-amber-800 shrink-0 cursor-pointer transition-all active:scale-95"
+            title="Ir al POS / Pantalla Principal"
+          >
             <span className="text-base">🍗</span>
             <span className="font-black text-xs text-amber-200 tracking-tight hidden sm:inline">
               SABOR CERVANTEÑO
             </span>
-          </div>
+          </button>
 
           {/* Navigation tabs in the same compact row */}
           <nav className="flex items-center gap-1">
