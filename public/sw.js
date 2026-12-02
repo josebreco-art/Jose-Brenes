@@ -1,13 +1,13 @@
 // Ultra-lightweight, high-speed Service Worker for Sabor Cervanteño POS
-const CACHE_NAME = 'sabor-pos-v2';
+const CACHE_NAME = 'sabor-pos-v4';
 
 // Core shell assets to precache for offline launch
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',
-  '/manifest.json',
-  '/icons/icon-192.png',
-  '/icons/icon-512.png',
+  '/manifest.json?v=4',
+  '/icons/pwa-192x192.png?v=4',
+  '/icons/pwa-512x512.png?v=4',
   '/images/products/pollo-crujiente.svg'
 ];
 

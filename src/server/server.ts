@@ -2893,15 +2893,34 @@ async function startServer() {
     ];
     const distPath = candidatePaths.find(p => fs.existsSync(path.join(p, 'index.html'))) || candidatePaths[0];
 
+    app.get('/favicon.ico', (req, res) => {
+      const icoCandidate = [
+        path.join(distPath, 'favicon.ico'),
+        path.join(process.cwd(), 'public', 'favicon.ico'),
+        path.join(process.cwd(), 'favicon.ico')
+      ].find(p => fs.existsSync(p));
+      if (icoCandidate) {
+        res.setHeader('Content-Type', 'image/x-icon');
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        return res.sendFile(icoCandidate);
+      }
+      res.status(404).end();
+    });
+
     app.use(express.static(distPath, {
-      maxAge: '1y',
-      immutable: true,
       index: false,
       setHeaders: (res, filePath) => {
-        if (filePath.endsWith('.html')) {
+        const normalized = filePath.replace(/\\/g, '/');
+        if (normalized.endsWith('.html') || normalized.endsWith('manifest.json') || normalized.endsWith('sw.js')) {
           res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           res.setHeader('Pragma', 'no-cache');
           res.setHeader('Expires', '0');
+        } else if (normalized.endsWith('.ico') || normalized.includes('/icons/') || normalized.endsWith('apple-touch-icon.png')) {
+          res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+        } else if (normalized.includes('/assets/')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else {
+          res.setHeader('Cache-Control', 'public, max-age=3600');
         }
       }
     }));
@@ -2928,7 +2947,7 @@ async function startServer() {
       ].find(p => fs.existsSync(p));
       if (mfCandidate) {
         res.setHeader('Content-Type', 'application/manifest+json');
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         return res.sendFile(mfCandidate);
       }
       res.status(404).send('Manifest not found');
