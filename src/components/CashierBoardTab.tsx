@@ -82,6 +82,8 @@ export const CashierBoardTab: React.FC<CashierBoardTabProps> = ({
     return getCostaRicaDate();
   });
   const [selectedCashierFilter, setSelectedCashierFilter] = useState<string>('ALL');
+  const [historicalPeriodSales, setHistoricalPeriodSales] = useState<Sale[]>([]);
+  const [isLoadingHistoricalSales, setIsLoadingHistoricalSales] = useState<boolean>(false);
 
   // Modals state
   const [isCreateModalOpen, setIsCreateModalOpen] = useState<boolean>(false);
@@ -142,11 +144,96 @@ export const CashierBoardTab: React.FC<CashierBoardTabProps> = ({
     loadUsers();
   }, []);
 
+  // Calcular rango exacto de fechas del período para consulta bajo demanda
+  const periodRange = useMemo(() => {
+    const todayStr = getCostaRicaDate();
+    const yesterdayStr = getCostaRicaDate(Date.now() - 86400000);
+
+    if (periodPreset === 'today') {
+      return { dateFrom: todayStr, dateTo: todayStr, isAll: false, needsRemoteFetch: false };
+    }
+    if (periodPreset === 'yesterday') {
+      return { dateFrom: yesterdayStr, dateTo: yesterdayStr, isAll: false, needsRemoteFetch: false };
+    }
+    if (periodPreset === 'week') {
+      const wStr = getCostaRicaDate(Date.now() - (7 * 86400000));
+      return { dateFrom: wStr, dateTo: todayStr, isAll: false, needsRemoteFetch: true };
+    }
+    if (periodPreset === 'month') {
+      const [y, m] = todayStr.split('-');
+      return { dateFrom: `${y}-${m}-01`, dateTo: todayStr, isAll: false, needsRemoteFetch: true };
+    }
+    if (periodPreset === 'last_month') {
+      const [yNum, mNum] = todayStr.split('-').map(Number);
+      const lastMonthY = mNum === 1 ? yNum - 1 : yNum;
+      const lastMonthM = mNum === 1 ? 12 : mNum - 1;
+      const startOfLastMonth = `${lastMonthY}-${String(lastMonthM).padStart(2, '0')}-01`;
+      const lastDayOfLastMonth = new Date(lastMonthY, lastMonthM, 0).getDate();
+      const endOfLastMonth = `${lastMonthY}-${String(lastMonthM).padStart(2, '0')}-${String(lastDayOfLastMonth).padStart(2, '0')}`;
+      return { dateFrom: startOfLastMonth, dateTo: endOfLastMonth, isAll: false, needsRemoteFetch: true };
+    }
+    if (periodPreset === 'custom') {
+      return {
+        dateFrom: customStartDate,
+        dateTo: customEndDate,
+        isAll: false,
+        needsRemoteFetch: !customStartDate || customStartDate < yesterdayStr
+      };
+    }
+    return { dateFrom: undefined, dateTo: undefined, isAll: true, needsRemoteFetch: true };
+  }, [periodPreset, customStartDate, customEndDate]);
+
+  useEffect(() => {
+    if (currentUser.role !== 'ADMINISTRADOR' && !isLocallyUnlocked) return;
+    if (boardSection !== 'performance') return;
+    if (!periodRange.needsRemoteFetch) {
+      setHistoricalPeriodSales([]);
+      setIsLoadingHistoricalSales(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingHistoricalSales(true);
+    PosApiService.getSales(
+      periodRange.isAll
+        ? { all: true }
+        : { dateFrom: periodRange.dateFrom, dateTo: periodRange.dateTo }
+    )
+      .then((fetched) => {
+        if (!cancelled && Array.isArray(fetched)) {
+          setHistoricalPeriodSales(fetched);
+        }
+      })
+      .catch((err) => {
+        console.warn('Error cargando ventas históricas para Tablero de Cajeros:', err);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingHistoricalSales(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [periodRange, boardSection, currentUser.role, isLocallyUnlocked]);
+
+  // Combinar ventas en vivo (hoy/ayer) con ventas históricas consultadas bajo demanda
+  const combinedSales = useMemo(() => {
+    if (historicalPeriodSales.length === 0) return sales || [];
+    const map = new Map<string, Sale>();
+    for (const s of historicalPeriodSales) {
+      if (s && s.id) map.set(s.id, s);
+    }
+    for (const s of (sales || [])) {
+      if (s && s.id) map.set(s.id, s);
+    }
+    return Array.from(map.values());
+  }, [sales, historicalPeriodSales]);
+
   // Filter sales by date range
   const filteredSales = useMemo(() => {
     const todayStr = getCostaRicaDate();
 
-    return (sales || []).filter(s => {
+    return combinedSales.filter(s => {
       if (!s) return false;
       const saleDate = s.timestamp ? getCostaRicaDate(s.timestamp) : (s.date || '');
       if (!saleDate) return false;
@@ -181,7 +268,7 @@ export const CashierBoardTab: React.FC<CashierBoardTabProps> = ({
       }
       return true; // 'all'
     });
-  }, [sales, periodPreset, customStartDate, customEndDate]);
+  }, [combinedSales, periodPreset, customStartDate, customEndDate]);
 
   // Period label for reports
   const periodLabel = useMemo(() => {
@@ -696,6 +783,12 @@ export const CashierBoardTab: React.FC<CashierBoardTabProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
+              {isLoadingHistoricalSales && (
+                <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
+                  <span>Consultando historial...</span>
+                </span>
+              )}
               <button
                 onClick={handleExportCommissionsCSV}
                 className="flex items-center gap-1.5 px-3.5 py-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl font-bold text-xs border border-stone-200 transition-colors"

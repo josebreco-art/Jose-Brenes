@@ -216,7 +216,23 @@ export const FiscalIssuerProfile: React.FC<{
     setSaveSuccess(false);
 
     try {
-      const res = await PosApiService.saveHaciendaDirectConfig(config);
+      const {
+        cryptographicKeyBase64: _ignoreKey,
+        cryptographicKeyPin: _ignorePin,
+        cryptographicKeyFileName: _ignoreKeyFile,
+        cryptographicKeyStatus: _ignoreKeyStatus,
+        haciendaUsername: _ignoreUser,
+        haciendaPassword: _ignorePass,
+        emailSmtpPassword: _ignoreSmtpPass,
+        lastFacturaNumber: _ignoreF,
+        lastTiqueteNumber: _ignoreT,
+        lastNotaCreditoNumber: _ignoreNC,
+        lastNotaDebitoNumber: _ignoreND,
+        lastFacturaCompraNumber: _ignoreFC,
+        lastReciboPagoNumber: _ignoreRP,
+        ...issuerPayload
+      } = config;
+      const res = await PosApiService.saveHaciendaDirectConfig(issuerPayload);
       if (res && res.success) {
         setConfig(res.config);
         setSaveSuccess(true);

@@ -1,15 +1,25 @@
 import fs from 'fs';
 import path from 'path';
 import { initializeApp } from 'firebase/app';
-import { initializeFirestore, getFirestore, doc, getDoc, setDoc, runTransaction, collection, getDocs, deleteDoc, query, orderBy, limit, startAfter, where, setLogLevel } from 'firebase/firestore';
+import { initializeFirestore, getFirestore, doc, getDoc, setDoc, runTransaction, collection, getDocs, deleteDoc, query, orderBy, limit, startAfter, where, documentId, setLogLevel } from 'firebase/firestore';
 
 const fbConfigPath = path.join(process.cwd(), 'firebase-applet-config.json');
 let firestoreDb: any = null;
 let firestoreQuotaExceeded = false;
 let firestoreQuotaExceededAt: number = 0;
 
-export function isFirestoreQuotaOrStreamError(err: any): boolean {
+export function isFirestoreQuerySizeLimitError(err: any): boolean {
   if (!err) return false;
+  const msg = (err.message || String(err)).toLowerCase();
+  return (
+    msg.includes('the query failed since it attempted to use') ||
+    msg.includes('134,217,728') ||
+    (msg.includes('attempted to use') && msg.includes('mib') && msg.includes('limit'))
+  );
+}
+
+export function isFirestoreQuotaOrStreamError(err: any): boolean {
+  if (!err || isFirestoreQuerySizeLimitError(err)) return false;
   const msg = (err.message || String(err)).toLowerCase();
   const code = err.code;
   return (
@@ -24,10 +34,7 @@ export function isFirestoreQuotaOrStreamError(err: any): boolean {
     msg.includes('exhausted maximum allowed queued writes') ||
     msg.includes('write stream exhausted') ||
     msg.includes('quota limit exceeded') ||
-    msg.includes('quota exceeded') ||
-    msg.includes('128') ||
-    msg.includes('attempted to use') ||
-    msg.includes('the query failed since it attempted to use')
+    msg.includes('quota exceeded')
   );
 }
 
@@ -270,6 +277,55 @@ export class Database {
   private lastMainDbSyncSignature = '';
   private lastRecentSalesSyncTimestamp = 0;
   private lastCloudCatalogSignature = '';
+  private historicalSalesCache = new Map<string, { ts: number; sales: Sale[] }>();
+  private historicalDocsCache = new Map<string, { ts: number; docs: ElectronicDocument[] }>();
+  private hasLocalPersistedDb = false;
+  private criticalReady = false;
+  private fullyInitialized = false;
+  private criticalInitPromise: Promise<void> | null = null;
+  private fullInitPromise: Promise<void> | null = null;
+  private criticalReadyResolvers: Array<() => void> = [];
+
+  public isCriticalReady(): boolean {
+    return this.criticalReady;
+  }
+
+  public isInitialized(): boolean {
+    return this.fullyInitialized;
+  }
+
+  public async waitForCriticalReady(timeoutMs = 8000): Promise<void> {
+    if (this.criticalReady) return;
+    if (!this.criticalInitPromise) {
+      this.initialize().catch(() => {});
+    }
+    await Promise.race([
+      new Promise<void>((resolve) => {
+        if (this.criticalReady) return resolve();
+        this.criticalReadyResolvers.push(resolve);
+      }),
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))
+    ]);
+  }
+
+  public async waitUntilInitialized(timeoutMs = 20000): Promise<void> {
+    if (this.fullyInitialized) return;
+    if (!this.fullInitPromise) {
+      this.initialize().catch(() => {});
+    }
+    await Promise.race([
+      this.fullInitPromise || Promise.resolve(),
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))
+    ]);
+  }
+
+  private markCriticalReady(): void {
+    if (!this.criticalReady) {
+      this.criticalReady = true;
+      const resolvers = this.criticalReadyResolvers.splice(0);
+      resolvers.forEach(r => r());
+    }
+  }
 
   public loadLocalCryptoKey(): string | null {
     try {
@@ -285,13 +341,13 @@ export class Database {
     return null;
   }
 
-  public saveLocalCryptoKey(keyBase64: string): void {
+  public saveLocalCryptoKey(keyBase64: string, skipCloudSync = false): void {
     try {
       this.ensureDataDirectory();
       if (keyBase64 && keyBase64.length > 50 && keyBase64 !== '[STORED_LOCALLY]') {
         const cleanKey = keyBase64.trim();
         fs.writeFileSync(CRYPTO_KEY_FILE_PATH, cleanKey, 'utf-8');
-        if (firestoreDb && !firestoreQuotaExceeded) {
+        if (!skipCloudSync && firestoreDb && !firestoreQuotaExceeded) {
           this.queueFirestoreWrite(async () => {
             const keyRef = doc(firestoreDb!, 'pos_data', 'hacienda_crypto_key');
             await setDoc(keyRef, {
@@ -307,16 +363,28 @@ export class Database {
   }
 
   public async initialize(): Promise<void> {
-    // 1. Preservar copia de los datos locales leídos de pos_database.json
-    const localProducts = this.data.products || [];
-    const localCategories = this.data.categories || [];
-    const localElectronicDocs = this.data.electronicDocuments || [];
-    const localSales = this.data.sales || [];
-    const localUsers = this.data.users || [];
-    const localHaciendaConfig = this.data.haciendaDirectConfig || { ...INITIAL_HACIENDA_DIRECT_CONFIG };
-    const localCryptoKey = (localHaciendaConfig.cryptographicKeyBase64 && localHaciendaConfig.cryptographicKeyBase64 !== '[STORED_LOCALLY]' && localHaciendaConfig.cryptographicKeyBase64.length > 50)
-      ? localHaciendaConfig.cryptographicKeyBase64
-      : this.loadLocalCryptoKey();
+    if (this.fullInitPromise) {
+      return this.fullInitPromise;
+    }
+
+    let resolveCritical!: () => void;
+    this.criticalInitPromise = new Promise<void>((resolve) => {
+      resolveCritical = resolve;
+    });
+
+    this.fullInitPromise = (async () => {
+      try {
+        // 1. Preservar copia de los datos locales leídos de pos_database.json (solo si existía en disco real)
+        const isFreshBootWithoutDisk = !this.hasLocalPersistedDb;
+        const localProducts = isFreshBootWithoutDisk ? [] : (this.data.products || []);
+        const localCategories = isFreshBootWithoutDisk ? [] : (this.data.categories || []);
+        const localElectronicDocs = this.data.electronicDocuments || [];
+        const localSales = this.data.sales || [];
+        const localUsers = isFreshBootWithoutDisk ? [] : (this.data.users || []);
+        const localHaciendaConfig = this.data.haciendaDirectConfig || { ...INITIAL_HACIENDA_DIRECT_CONFIG };
+        const localCryptoKey = (localHaciendaConfig.cryptographicKeyBase64 && localHaciendaConfig.cryptographicKeyBase64 !== '[STORED_LOCALLY]' && localHaciendaConfig.cryptographicKeyBase64.length > 50)
+          ? localHaciendaConfig.cryptographicKeyBase64
+          : this.loadLocalCryptoKey();
 
     if (firestoreDb && !firestoreQuotaExceeded) {
       console.log('⏳ Verificando base de datos persistente en Firebase Firestore...');
@@ -363,11 +431,47 @@ export class Database {
             : (cloudData.electronicDocuments || []);
 
           // PRESERVAR CONFIGURACIÓN FISCAL Y LLAVE CRIPTOGRÁFICA:
-          // Jamás permitir que cloudData sobrescriba la llave criptográfica local con '[STORED_LOCALLY]'
-          const mergedHaciendaConfig = {
+          // Fusionar sin permitir que strings vacíos o ceros borren PIN, credenciales ATV o contadores vigentes
+          const cloudHaciendaConfig = (cloudData.haciendaDirectConfig || {}) as Partial<HaciendaDirectConfig>;
+          const mergedHaciendaConfig: HaciendaDirectConfig = {
             ...localHaciendaConfig,
-            ...(cloudData.haciendaDirectConfig || {})
+            ...cloudHaciendaConfig
           };
+
+          const protectedCredentialFields: Array<keyof HaciendaDirectConfig> = [
+            'cryptographicKeyPin',
+            'haciendaUsername',
+            'haciendaPassword',
+            'emailSmtpPassword',
+            'cryptographicKeyFileName',
+            'emailSmtpHost',
+            'emailSmtpUser'
+          ];
+          for (const field of protectedCredentialFields) {
+            const cloudVal = typeof cloudHaciendaConfig[field] === 'string' ? (cloudHaciendaConfig[field] as string).trim() : '';
+            const localVal = typeof localHaciendaConfig[field] === 'string' ? (localHaciendaConfig[field] as string).trim() : '';
+            if (cloudVal) {
+              (mergedHaciendaConfig as any)[field] = cloudHaciendaConfig[field];
+            } else if (localVal) {
+              (mergedHaciendaConfig as any)[field] = localHaciendaConfig[field];
+            }
+          }
+
+          const protectedCounterFields: Array<keyof HaciendaDirectConfig> = [
+            'lastFacturaNumber',
+            'lastTiqueteNumber',
+            'lastNotaCreditoNumber',
+            'lastNotaDebitoNumber',
+            'lastFacturaCompraNumber',
+            'lastReciboPagoNumber'
+          ];
+          for (const counterField of protectedCounterFields) {
+            const cloudNum = Number(cloudHaciendaConfig[counterField] || 0);
+            const localNum = Number(localHaciendaConfig[counterField] || 0);
+            if (cloudNum > 0 || localNum > 0) {
+              (mergedHaciendaConfig as any)[counterField] = Math.max(cloudNum, localNum);
+            }
+          }
 
           // Restaurar emisorLogoBase64 si no viene en haciendaDirectConfig para evitar duplicación de peso en la nube
           if (!mergedHaciendaConfig.emisorLogoBase64 && (cloudData.restaurantInfo?.logoBase64 || localHaciendaConfig.emisorLogoBase64 || this.data.restaurantInfo?.logoBase64)) {
@@ -388,6 +492,39 @@ export class Database {
             });
           }
 
+          // Auto-recuperación preventiva desde punto de restauración si faltan PIN o credenciales ATV tras un arranque limpio previo
+          let restoredFromBackup = false;
+          if (!mergedHaciendaConfig.cryptographicKeyPin || !mergedHaciendaConfig.haciendaUsername || !mergedHaciendaConfig.haciendaPassword) {
+            try {
+              const restoreSnap = await getDoc(doc(firestoreDb, 'pos_data', 'restore_point_pre_paso1'));
+              if (restoreSnap.exists()) {
+                const restoreData = restoreSnap.data() as any;
+                const backupHacienda = (restoreData?.main_database?.haciendaDirectConfig || restoreData?.haciendaDirectConfig || {}) as Partial<HaciendaDirectConfig>;
+                for (const field of protectedCredentialFields) {
+                  const currentVal = typeof mergedHaciendaConfig[field] === 'string' ? (mergedHaciendaConfig[field] as string).trim() : '';
+                  const backupVal = typeof backupHacienda[field] === 'string' ? (backupHacienda[field] as string).trim() : '';
+                  if (!currentVal && backupVal) {
+                    (mergedHaciendaConfig as any)[field] = backupHacienda[field];
+                    restoredFromBackup = true;
+                  }
+                }
+                for (const counterField of protectedCounterFields) {
+                  const currentNum = Number(mergedHaciendaConfig[counterField] || 0);
+                  const backupNum = Number(backupHacienda[counterField] || 0);
+                  if (currentNum === 0 && backupNum > 0) {
+                    (mergedHaciendaConfig as any)[counterField] = backupNum;
+                    restoredFromBackup = true;
+                  }
+                }
+                if (restoredFromBackup) {
+                  console.log('🛡️ Credenciales fiscales/PIN faltantes recuperados automáticamente desde pos_data/restore_point_pre_paso1.');
+                }
+              }
+            } catch (restoreErr) {
+              console.warn('⚠️ No se pudo consultar restore_point_pre_paso1 para auto-recuperación:', restoreErr);
+            }
+          }
+
           // BLINDAJE DEFINITIVO: La llave oficial en la nube (Firestore pos_data/hacienda_crypto_key)
           // siempre tiene prioridad absoluta para que ningún reinicio vuelva a usar una llave vieja del disco.
           let cloudCryptoKey: string | null = null;
@@ -405,8 +542,9 @@ export class Database {
 
           if (cloudCryptoKey) {
             mergedHaciendaConfig.cryptographicKeyBase64 = cloudCryptoKey;
-            // Actualizar la caché de disco local con la llave oficial vigente de la nube
-            this.saveLocalCryptoKey(cloudCryptoKey);
+            // Actualizar únicamente la caché de disco local sin reescribir redundantemente a Firestore
+            this.saveLocalCryptoKey(cloudCryptoKey, true);
+            XmlSignerService.invalidateCache();
           } else if (localCryptoKey) {
             mergedHaciendaConfig.cryptographicKeyBase64 = localCryptoKey;
           } else {
@@ -500,26 +638,34 @@ export class Database {
           });
 
           // PRESERVACIÓN AUTORITATIVA DE LA CAJA ACTIVA:
-          // Si la caja local está ABIERTA o pertenece a la fecha de hoy, jamás sobreescribirla
-          // con una caja cerrada o desactualizada proveniente de la nube.
+          // Si el contenedor arrancó en limpio sin archivo local real (!this.hasLocalPersistedDb),
+          // la caja por defecto (reg-001) en memoria JAMÁS debe sobrescribir la caja real de Firestore.
           const localReg = this.data.currentCashRegister;
           const cloudReg = cloudData.currentCashRegister;
-          let activeRegister = localReg;
+          let activeRegister = cloudReg || localReg;
 
-          const todayCrStr = getCostaRicaDate();
-          const localRegDate = localReg?.openTime ? getCostaRicaDate(new Date(localReg.openTime).getTime()) : '';
-          const cloudRegDate = cloudReg?.openTime ? getCostaRicaDate(new Date(cloudReg.openTime).getTime()) : '';
+          if (!isFreshBootWithoutDisk) {
+            const todayCrStr = getCostaRicaDate();
+            const localRegDate = localReg?.openTime ? getCostaRicaDate(new Date(localReg.openTime).getTime()) : '';
+            const cloudRegDate = cloudReg?.openTime ? getCostaRicaDate(new Date(cloudReg.openTime).getTime()) : '';
 
-          if (localReg && localReg.status === 'OPEN' && localRegDate === todayCrStr) {
-            activeRegister = localReg;
-          } else if (cloudReg && cloudReg.status === 'OPEN' && cloudRegDate === todayCrStr) {
-            activeRegister = cloudReg;
-          } else if (localReg && localRegDate === todayCrStr) {
-            activeRegister = localReg;
-          } else if (cloudReg && cloudRegDate === todayCrStr) {
-            activeRegister = cloudReg;
-          } else {
-            activeRegister = cloudReg || localReg;
+            if (localReg && cloudReg && localReg.id === cloudReg.id) {
+              if (cloudReg.status === 'CLOSED' && localReg.status !== 'CLOSED') {
+                activeRegister = cloudReg;
+              } else {
+                activeRegister = localReg;
+              }
+            } else if (localReg && localReg.status === 'OPEN' && localRegDate === todayCrStr) {
+              activeRegister = localReg;
+            } else if (cloudReg && cloudReg.status === 'OPEN' && cloudRegDate === todayCrStr) {
+              activeRegister = cloudReg;
+            } else if (localReg && localRegDate === todayCrStr) {
+              activeRegister = localReg;
+            } else if (cloudReg && cloudRegDate === todayCrStr) {
+              activeRegister = cloudReg;
+            } else {
+              activeRegister = cloudReg || localReg;
+            }
           }
 
           if (activeRegister) {
@@ -598,10 +744,17 @@ export class Database {
 
           
           console.log(`☁️ Base de datos sincronizada con Firestore (${this.data.products.length} platillos, ${this.data.categories.length} categorías, ${this.data.customers.length} clientes, ${this.data.sales.length} ventas, ${this.data.kitchenOrders.length} comandas).`);
+          if (restoredFromBackup) {
+            this.saveDatabaseSync(this.data, true);
+          }
         } else {
           console.log('ℹ️ Base de datos remota vacía. Inicializando estado con datos locales...');
           this.triggerFirestoreSync(true);
         }
+
+        // Fase crítica completada (llave .p12, configuración Hacienda, catálogo, caja, usuarios y clientes listos)
+        this.markCriticalReady();
+        resolveCritical();
 
         // =========================================================================
         // RECUPERACIÓN OFICIAL DE DOCUMENTOS FISCALES DESDE LA COLECCIÓN electronic_documents
@@ -680,30 +833,42 @@ export class Database {
         // RECUPERACIÓN Y MIGRACIÓN DE VENTAS DESDE LA COLECCIÓN INDEPENDIENTE 'sales'
         // =========================================================================
         try {
-          console.log('📑 Consultando ventas recientes en Firestore sales...');
+          console.log('⚡ [Arranque Liviano] Consultando ventas recientes en Firestore sales...');
           const salesColRef = collection(firestoreDb, 'sales');
           const todayCrStr = getCostaRicaDate();
           const yesterdayCrStr = getCostaRicaDate(Date.now() - 24 * 60 * 60 * 1000);
+          const sevenDaysAgoCrStr = getCostaRicaDate(Date.now() - 7 * 24 * 60 * 60 * 1000);
 
-          // 1. Si el contenedor despertó en frío con menos de 1,000 ventas en disco, recuperar la colección completa de Firestore;
-          // si ya cuenta con el historial en disco, consultar únicamente hoy y ayer para ahorrar cuota.
-          const isColdBoot = (this.data.sales || []).length < 1000;
-          const recentSnap = isColdBoot
-            ? await getDocs(salesColRef)
-            : await getDocs(query(salesColRef, where('date', '>=', yesterdayCrStr), limit(200)));
-          console.log(`📑 Ventas (${isColdBoot ? 'recuperación completa en frío' : `>= ${yesterdayCrStr}`}) encontradas en Firestore: ${recentSnap.size}`);
+          // Subparte 1A + 1B (Arranque liviano): consultar únicamente hoy y ayer desde Firestore
+          const recentSnap = await getDocs(query(salesColRef, where('date', '>=', yesterdayCrStr), limit(500)));
+          console.log(`⚡ [Arranque Liviano] Ventas recientes (>= ${yesterdayCrStr}) encontradas en Firestore: ${recentSnap.size}`);
 
           const salesMap = new Map<string, Sale>();
           const cloudSaleIds = new Set<string>();
 
-          // Indexar ventas locales actuales en memoria
+          const activeReg = this.data.currentCashRegister;
+          const activeRegOpenMs = activeReg && activeReg.status === 'OPEN' && activeReg.openTime
+            ? new Date(activeReg.openTime).getTime()
+            : 0;
+
+          const isOperationalSale = (s: Sale): boolean => {
+            if (!s || !s.id) return false;
+            const sDate = s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : '');
+            if (sDate && sDate >= yesterdayCrStr) return true;
+            if (activeRegOpenMs > 0 && (s.timestamp || 0) >= activeRegOpenMs) return true;
+            const hasRealKey = Boolean(s.numericKey50 && /^\d{50}$/.test(s.numericKey50));
+            const isAlreadyInvoiced = (s.invoiceStatus === 'INVOICED' || s.haciendaStatus === 'ACEPTADO_HACIENDA') && hasRealKey;
+            return !isAlreadyInvoiced && s.haciendaStatus !== 'CONTINGENCIA_VENCIDA' && s.haciendaStatus !== 'ANULADO_POR_NC' && sDate >= sevenDaysAgoCrStr;
+          };
+
+          // Indexar únicamente ventas locales dentro de la ventana operativa liviana (el histórico anterior vive seguro en Firestore)
           (this.data.sales || []).forEach(s => {
-            if (s && s.id) {
+            if (isOperationalSale(s)) {
               salesMap.set(s.id, s);
             }
           });
 
-          // Fusionar con ventas desde Firestore 'sales'
+          // Fusionar con ventas recientes desde Firestore 'sales'
           recentSnap.forEach(saleDoc => {
             if (saleDoc.exists()) {
               const saleData = saleDoc.data() as Sale;
@@ -722,11 +887,23 @@ export class Database {
 
           this.data.sales = Array.from(salesMap.values());
           this.data.sales.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-          console.log(`✅ Ventas recuperadas desde Firestore 'sales'. Total en memoria: ${this.data.sales.length}.`);
-          if (isColdBoot) {
-            this.reconcileSalesFromDocuments();
-            this.persist(true);
+
+          // Mantener en memoria/disco únicamente comprobantes recientes (hoy, ayer o vinculados a las ventas operativas activas)
+          const operationalSaleIds = new Set(this.data.sales.map(s => s.id));
+          const operationalKeys = new Set(this.data.sales.map(s => s.numericKey50).filter(Boolean));
+          this.data.electronicDocuments = (this.data.electronicDocuments || []).filter(d => {
+            if (!d) return false;
+            if (d.saleId && operationalSaleIds.has(d.saleId)) return true;
+            if (d.numericKey && operationalKeys.has(d.numericKey)) return true;
+            const dDate = (d.issueDate || d.createdAt) ? getCostaRicaDate(new Date(d.issueDate || d.createdAt!).getTime()) : '';
+            return Boolean(dDate && dDate >= yesterdayCrStr);
+          });
+
+          if (this.data.currentCashRegister) {
+            this.recalculateRegisterTotals(this.data.currentCashRegister);
           }
+
+          console.log(`✅ [Arranque Liviano] Memoria operativa lista: ${this.data.sales.length} ventas y ${this.data.electronicDocuments.length} comprobantes recientes (histórico resguardado en Firestore).`);
 
           // Migración controlada: Subir únicamente ventas de HOY que aún no existan en Firestore
           if (firestoreDb && !firestoreQuotaExceeded && this.data.sales.length > 0) {
@@ -770,6 +947,9 @@ export class Database {
       console.log('ℹ️ Operando con base de datos local JSON protegida.');
     }
 
+    this.markCriticalReady();
+    resolveCritical();
+
     // =========================================================================
     // RECONCILIACIÓN Y VINCULACIÓN AUTOMÁTICA DE VENTAS CON SUS COMPROBANTES FISCALES
     // =========================================================================
@@ -777,7 +957,16 @@ export class Database {
 
     this.sanitizeConsecutiveControls();
     // Guardar el estado consolidado de forma atómica y compacta en el disco local y copia de respaldo
+    this.hasLocalPersistedDb = true;
     this.saveDatabaseSync(this.data, false, true);
+      } finally {
+        this.markCriticalReady();
+        resolveCritical();
+        this.fullyInitialized = true;
+      }
+    })();
+
+    return this.fullInitPromise;
   }
 
   public sanitizeConsecutiveControls(): void {
@@ -1287,6 +1476,7 @@ export class Database {
       if (fs.existsSync(DB_FILE_PATH)) {
         const raw = fs.readFileSync(DB_FILE_PATH, 'utf-8');
         const parsed = JSON.parse(raw);
+        this.hasLocalPersistedDb = true;
         console.log('✅ Base de datos cargada exitosamente desde:', DB_FILE_PATH);
         const rawProducts: Product[] = (parsed.products !== undefined ? parsed.products : INITIAL_PRODUCTS)
           .filter((p: Product) => p && p.id && !/^p-\d+$/.test(String(p.id)));
@@ -1322,48 +1512,35 @@ export class Database {
           }
         }
 
-        // Salvaguarda de autocuración: si un snapshot revirtió pos_database.json a menos de 4,000 ventas,
-        // fusionar automáticamente el respaldo maestro protegido en backups/ sin perder ventas nuevas.
-        if (!Array.isArray(parsed.sales) || parsed.sales.length < 4000) {
-          const masterBackupPath = path.join(process.cwd(), 'backups', 'sabor_cervanteno_backup_2026-10-26_61209cc2.json');
-          if (fs.existsSync(masterBackupPath)) {
-            try {
-              const masterBackup = JSON.parse(fs.readFileSync(masterBackupPath, 'utf-8'));
-              const mergedSalesMap = new Map<string, Sale>();
-              for (const s of (masterBackup.sales || [])) {
-                if (s && s.id) {
-                  const { xmlEmitted, xmlHaciendaResponse, ...cleanS } = s;
-                  mergedSalesMap.set(s.id, cleanS);
-                }
-              }
-              for (const s of (parsed.sales || [])) {
-                if (s && s.id) {
-                  const { xmlEmitted, xmlHaciendaResponse, ...cleanS } = s;
-                  mergedSalesMap.set(s.id, { ...(mergedSalesMap.get(s.id) || {}), ...cleanS });
-                }
-              }
-              parsed.sales = Array.from(mergedSalesMap.values());
-
-              const mergedDocsMap = new Map<string, ElectronicDocument>();
-              for (const d of (masterBackup.electronicDocuments || [])) {
-                if (d && (d.numericKey || d.id)) {
-                  const { xmlGenerated, xmlResponseHacienda, ...cleanD } = d;
-                  mergedDocsMap.set(d.numericKey || d.id, cleanD as ElectronicDocument);
-                }
-              }
-              for (const d of (parsed.electronicDocuments || [])) {
-                if (d && (d.numericKey || d.id)) {
-                  const k = d.numericKey || d.id;
-                  const { xmlGenerated, xmlResponseHacienda, ...cleanD } = d;
-                  mergedDocsMap.set(k, { ...(mergedDocsMap.get(k) || {}), ...cleanD } as ElectronicDocument);
-                }
-              }
-              parsed.electronicDocuments = Array.from(mergedDocsMap.values());
-              console.log(`🛡️ [Autocuración] Historial maestro fusionado automáticamente (${parsed.sales.length} ventas, ${parsed.electronicDocuments.length} comprobantes).`);
-            } catch (healErr) {
-              console.warn('⚠️ No se pudo fusionar respaldo maestro en autocuración:', healErr);
-            }
-          }
+        // Subparte 1B (Arranque liviano): no re-inyectar respaldos históricos masivos (4,000+ ventas) en disco.
+        // Al cargar caché local, conservar únicamente hoy, ayer, el turno abierto y ventas pendientes recientes.
+        const loadYesterdayStr = getCostaRicaDate(Date.now() - 24 * 60 * 60 * 1000);
+        const loadSevenDaysAgoStr = getCostaRicaDate(Date.now() - 7 * 24 * 60 * 60 * 1000);
+        const diskReg = parsed.currentCashRegister;
+        const diskRegOpenMs = diskReg && diskReg.status === 'OPEN' && diskReg.openTime
+          ? new Date(diskReg.openTime).getTime()
+          : 0;
+        if (Array.isArray(parsed.sales) && parsed.sales.length > 0) {
+          parsed.sales = parsed.sales.filter((s: Sale) => {
+            if (!s || !s.id) return false;
+            const sDate = s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : '');
+            if (sDate && sDate >= loadYesterdayStr) return true;
+            if (diskRegOpenMs > 0 && (s.timestamp || 0) >= diskRegOpenMs) return true;
+            const hasRealKey = Boolean(s.numericKey50 && /^\d{50}$/.test(s.numericKey50));
+            const isAlreadyInvoiced = (s.invoiceStatus === 'INVOICED' || s.haciendaStatus === 'ACEPTADO_HACIENDA') && hasRealKey;
+            return !isAlreadyInvoiced && s.haciendaStatus !== 'CONTINGENCIA_VENCIDA' && s.haciendaStatus !== 'ANULADO_POR_NC' && sDate >= loadSevenDaysAgoStr;
+          });
+        }
+        if (Array.isArray(parsed.electronicDocuments) && parsed.electronicDocuments.length > 0) {
+          const keptSaleIds = new Set((parsed.sales || []).map((s: Sale) => s.id));
+          const keptKeys = new Set((parsed.sales || []).map((s: Sale) => s.numericKey50).filter(Boolean));
+          parsed.electronicDocuments = parsed.electronicDocuments.filter((d: ElectronicDocument) => {
+            if (!d) return false;
+            if (d.saleId && keptSaleIds.has(d.saleId)) return true;
+            if (d.numericKey && keptKeys.has(d.numericKey)) return true;
+            const dDate = (d.issueDate || d.createdAt) ? getCostaRicaDate(new Date(d.issueDate || d.createdAt!).getTime()) : '';
+            return Boolean(dDate && dDate >= loadYesterdayStr);
+          });
         }
 
         // Normalizar fechas, horas y consecutivos diarios limpios (#101, #102...) para evitar saltos o consecutivos fiscales
@@ -1457,8 +1634,8 @@ export class Database {
       console.error('⚠️ Error al leer archivo de base de datos, creando nueva instancia segura:', err);
     }
 
+    this.hasLocalPersistedDb = false;
     const defaultData = this.getDefaultData();
-    this.saveDatabaseSync(defaultData);
     return defaultData;
   }
 
@@ -1544,6 +1721,8 @@ export class Database {
    */
   public triggerFirestoreSync(immediate = false): void {
     if (!firestoreDb) return;
+    // Blindaje de arranque limpio: si arrancó sin disco local, jamás escribir a Firestore antes de completar la carga crítica desde la nube
+    if (!this.hasLocalPersistedDb && !this.criticalReady) return;
 
     // Si la cuota o el stream fue agotado, aplicar ventana de espera de 15 minutos
     if (firestoreQuotaExceeded) {
@@ -2566,6 +2745,355 @@ export class Database {
     };
   }
 
+  private invalidateHistoricalSalesCache(): void {
+    this.historicalSalesCache.clear();
+  }
+
+  /**
+   * Lee una colección de Firestore en lotes paginados con cursor (`startAfter` + `limit`)
+   * usando únicamente índices simples (campo filtrado o `__name__`), con reducción adaptativa
+   * del tamaño de lote si algún documento contiene blobs pesados cercanos al límite de 128 MiB.
+   */
+  private async fetchCollectionBatched<T>(options: {
+    collectionName: string;
+    constraints?: any[];
+    orderField: string | ReturnType<typeof documentId>;
+    initialBatchSize?: number;
+    onBatch: (items: Array<{ id: string; data: T }>) => void;
+  }): Promise<number> {
+    if (!firestoreDb) return 0;
+
+    const colRef = collection(firestoreDb, options.collectionName);
+    const constraints = options.constraints || [];
+    let currentBatchSize = Math.max(1, options.initialBatchSize || 40);
+    let lastSnap: any = null;
+    let totalRead = 0;
+
+    while (true) {
+      let snap: any;
+      while (true) {
+        try {
+          const queryParts: any[] = [...constraints, orderBy(options.orderField as any, 'asc')];
+          if (lastSnap) {
+            queryParts.push(startAfter(lastSnap));
+          }
+          queryParts.push(limit(currentBatchSize));
+          snap = await getDocs(query(colRef, ...queryParts));
+          break;
+        } catch (err: any) {
+          if (isFirestoreQuerySizeLimitError(err) && currentBatchSize > 1) {
+            const nextSize = currentBatchSize > 60 ? 50 : currentBatchSize > 20 ? 15 : currentBatchSize > 5 ? 5 : 1;
+            console.warn(
+              `⚠️ [${options.collectionName}] Lote de ${currentBatchSize} docs superó el límite de 128 MiB; reintentando con lote de ${nextSize}...`
+            );
+            currentBatchSize = nextSize;
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!snap || snap.empty || snap.docs.length === 0) {
+        break;
+      }
+
+      const batchItems: Array<{ id: string; data: T }> = [];
+      snap.forEach((docSnap: any) => {
+        if (docSnap.exists()) {
+          batchItems.push({
+            id: docSnap.id,
+            data: docSnap.data() as T
+          });
+        }
+      });
+
+      if (batchItems.length > 0) {
+        options.onBatch(batchItems);
+        totalRead += batchItems.length;
+      }
+
+      lastSnap = snap.docs[snap.docs.length - 1];
+      if (snap.docs.length < currentBatchSize) {
+        break;
+      }
+    }
+
+    return totalRead;
+  }
+
+  /**
+   * Divide un rango de fechas [dateFrom, dateTo] en particiones contiguas disjuntas
+   * y las consulta en paralelo con `fetchCollectionBatched` para acelerar descargas mensuales
+   * sin superar los límites de memoria de Firestore ni de tiempo de espera HTTP.
+   */
+  private async fetchDateRangePartitioned<T>(options: {
+    collectionName: string;
+    dateField: string;
+    dateFrom: string;
+    dateTo: string;
+    upperBoundSuffix?: string;
+    initialBatchSize: number;
+    maxParallelChunks?: number;
+    onBatch: (items: Array<{ id: string; data: T }>) => void;
+  }): Promise<number> {
+    if (!firestoreDb) return 0;
+
+    const p1 = options.dateFrom.split('-').map(Number);
+    const p2 = options.dateTo.split('-').map(Number);
+    const validDates =
+      p1.length === 3 && p2.length === 3 && !p1.some(isNaN) && !p2.some(isNaN);
+
+    if (!validDates || options.dateFrom > options.dateTo) {
+      return this.fetchCollectionBatched<T>({
+        collectionName: options.collectionName,
+        constraints: [
+          where(options.dateField, '>=', options.dateFrom),
+          where(options.dateField, '<=', `${options.dateTo}${options.upperBoundSuffix || ''}`)
+        ],
+        orderField: options.dateField,
+        initialBatchSize: options.initialBatchSize,
+        onBatch: options.onBatch
+      });
+    }
+
+    const startMs = Date.UTC(p1[0], p1[1] - 1, p1[2]);
+    const endMs = Date.UTC(p2[0], p2[1] - 1, p2[2]);
+    const totalDays = Math.floor((endMs - startMs) / 86400000) + 1;
+    const maxChunks = options.maxParallelChunks || 5;
+    const chunkCount = totalDays <= 3 ? 1 : Math.min(maxChunks, Math.max(1, Math.floor(totalDays / 2)));
+
+    if (chunkCount <= 1) {
+      return this.fetchCollectionBatched<T>({
+        collectionName: options.collectionName,
+        constraints: [
+          where(options.dateField, '>=', options.dateFrom),
+          where(options.dateField, '<=', `${options.dateTo}${options.upperBoundSuffix || ''}`)
+        ],
+        orderField: options.dateField,
+        initialBatchSize: options.initialBatchSize,
+        onBatch: options.onBatch
+      });
+    }
+
+    const chunks: Array<{ from: string; to: string }> = [];
+    let chunkStartDay = 0;
+    for (let i = 0; i < chunkCount; i++) {
+      const chunkEndDay = i === chunkCount - 1
+        ? totalDays - 1
+        : Math.floor(((i + 1) * totalDays) / chunkCount) - 1;
+      if (chunkEndDay >= chunkStartDay) {
+        chunks.push({
+          from: new Date(startMs + chunkStartDay * 86400000).toISOString().slice(0, 10),
+          to: new Date(startMs + chunkEndDay * 86400000).toISOString().slice(0, 10)
+        });
+        chunkStartDay = chunkEndDay + 1;
+      }
+    }
+
+    const counts = await Promise.all(
+      chunks.map(chunk =>
+        this.fetchCollectionBatched<T>({
+          collectionName: options.collectionName,
+          constraints: [
+            where(options.dateField, '>=', chunk.from),
+            where(options.dateField, '<=', `${chunk.to}${options.upperBoundSuffix || ''}`)
+          ],
+          orderField: options.dateField,
+          initialBatchSize: options.initialBatchSize,
+          onBatch: options.onBatch
+        })
+      )
+    );
+
+    return counts.reduce((acc, c) => acc + c, 0);
+  }
+
+  /**
+   * Consulta toda una colección histórica dividiéndola en particiones paralelas por rango de fechas
+   * usando únicamente 2 lecturas ligeras (`limit(1)` asc/desc) para determinar extremos.
+   * Si algún registro no tiene fecha válida o falla el cálculo de extremos, recurre a `documentId()`.
+   */
+  private async fetchAllPartitioned<T>(options: {
+    collectionName: string;
+    dateField: string;
+    upperBoundSuffix?: string;
+    initialBatchSize: number;
+    maxParallelChunks?: number;
+    onBatch: (items: Array<{ id: string; data: T }>) => void;
+  }): Promise<number> {
+    if (!firestoreDb) return 0;
+
+    try {
+      const colRef = collection(firestoreDb, options.collectionName);
+      const [minSnap, maxSnap] = await Promise.all([
+        getDocs(query(colRef, orderBy(options.dateField, 'asc'), limit(1))),
+        getDocs(query(colRef, orderBy(options.dateField, 'desc'), limit(1)))
+      ]);
+
+      if (minSnap.empty || maxSnap.empty) return 0;
+
+      const rawMin = String(minSnap.docs[0].data()?.[options.dateField] || '').slice(0, 10);
+      const rawMax = String(maxSnap.docs[0].data()?.[options.dateField] || '').slice(0, 10);
+      const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+
+      if (isoDateRe.test(rawMin) && isoDateRe.test(rawMax) && rawMin <= rawMax) {
+        return await this.fetchDateRangePartitioned<T>({
+          collectionName: options.collectionName,
+          dateField: options.dateField,
+          dateFrom: rawMin,
+          dateTo: rawMax,
+          upperBoundSuffix: options.upperBoundSuffix,
+          initialBatchSize: options.initialBatchSize,
+          maxParallelChunks: options.maxParallelChunks || 8,
+          onBatch: options.onBatch
+        });
+      }
+    } catch (err: any) {
+      console.warn(`⚠️ [${options.collectionName}] Fallback a lectura secuencial por documentId():`, err?.message || err);
+    }
+
+    return this.fetchCollectionBatched<T>({
+      collectionName: options.collectionName,
+      constraints: [],
+      orderField: documentId(),
+      initialBatchSize: options.initialBatchSize,
+      onBatch: options.onBatch
+    });
+  }
+
+  /**
+   * Consulta ventas históricas bajo demanda directamente desde Firestore (Subparte 2A),
+   * combinando el resultado con las ventas operativas recientes en memoria (hoy/ayer)
+   * sin saturar la RAM ni el arranque del servidor.
+   */
+  public async getHistoricalSales(options: {
+    dateFrom?: string;
+    dateTo?: string;
+    all?: boolean;
+    limitCount?: number;
+    throwOnError?: boolean;
+  } = {}): Promise<Sale[]> {
+    const yesterdayCrStr = getCostaRicaDate(Date.now() - 24 * 60 * 60 * 1000);
+    const localSales = this.getSales();
+
+    const filterAndSort = (list: Sale[]): Sale[] => {
+      let filtered = list;
+      if (options.dateFrom) {
+        filtered = filtered.filter(s => {
+          const d = s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : '');
+          return Boolean(d && d >= options.dateFrom!);
+        });
+      }
+      if (options.dateTo) {
+        filtered = filtered.filter(s => {
+          const d = s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : '');
+          return Boolean(d && d <= options.dateTo!);
+        });
+      }
+      filtered.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+      if (options.limitCount && options.limitCount > 0) {
+        return filtered.slice(0, options.limitCount);
+      }
+      return filtered;
+    };
+
+    // Si todo el rango consultado está dentro de hoy/ayer (ya cargado en memoria), responder al instante sin leer Firestore
+    if (!options.all && options.dateFrom && options.dateFrom >= yesterdayCrStr) {
+      return filterAndSort(localSales);
+    }
+
+    if (!firestoreDb || firestoreQuotaExceeded) {
+      if (options.throwOnError && firestoreQuotaExceeded) {
+        throw new Error('Firebase Firestore alcanzó temporalmente la cuota de operaciones. Intente nuevamente en unos minutos.');
+      }
+      return filterAndSort(localSales);
+    }
+
+    const cacheKey = `${options.all ? 'ALL' : 'RANGE'}|${options.dateFrom || ''}|${options.dateTo || ''}`;
+    const cached = this.historicalSalesCache.get(cacheKey);
+    const now = Date.now();
+    let cloudFetched: Sale[] | null = null;
+
+    if (cached && now - cached.ts < 60000) {
+      cloudFetched = cached.sales;
+    } else {
+      try {
+        const fetched: Sale[] = [];
+        const onSalesBatch = (batch: Array<{ id: string; data: Sale }>) => {
+          for (const { data: s } of batch) {
+            if (s && s.id) {
+              if (s.xmlEmitted || s.xmlHaciendaResponse) {
+                const { xmlEmitted, xmlHaciendaResponse, ...cleanSale } = s;
+                fetched.push(cleanSale as Sale);
+              } else {
+                fetched.push(s);
+              }
+            }
+          }
+        };
+
+        if (!options.all && options.dateFrom && options.dateTo) {
+          await this.fetchDateRangePartitioned<Sale>({
+            collectionName: 'sales',
+            dateField: 'date',
+            dateFrom: options.dateFrom,
+            dateTo: options.dateTo,
+            initialBatchSize: 250,
+            maxParallelChunks: 8,
+            onBatch: onSalesBatch
+          });
+        } else if (options.all || (!options.dateFrom && !options.dateTo)) {
+          await this.fetchAllPartitioned<Sale>({
+            collectionName: 'sales',
+            dateField: 'date',
+            initialBatchSize: 250,
+            maxParallelChunks: 8,
+            onBatch: onSalesBatch
+          });
+        } else {
+          const constraints: any[] = [];
+          if (options.dateFrom) constraints.push(where('date', '>=', options.dateFrom));
+          if (options.dateTo) constraints.push(where('date', '<=', options.dateTo));
+          await this.fetchCollectionBatched<Sale>({
+            collectionName: 'sales',
+            constraints,
+            orderField: 'date',
+            initialBatchSize: 250,
+            onBatch: onSalesBatch
+          });
+        }
+
+        // Guardar en caché temporal (máximo 8 consultas distintas para cuidar RAM)
+        if (this.historicalSalesCache.size >= 8) {
+          const oldestKey = this.historicalSalesCache.keys().next().value;
+          if (oldestKey) this.historicalSalesCache.delete(oldestKey);
+        }
+        this.historicalSalesCache.set(cacheKey, { ts: now, sales: fetched });
+        cloudFetched = fetched;
+      } catch (err: any) {
+        if (options.throwOnError) {
+          throw new Error(`Error consultando ventas históricas en Firestore: ${err?.message || err}`);
+        }
+        console.warn('⚠️ Error consultando ventas históricas en Firestore, usando memoria local:', err?.message || err);
+        return filterAndSort(localSales);
+      }
+    }
+
+    // Combinar ventas de Firestore con las de memoria local (memoria local prevalece en registros recientes/pendientes)
+    const mergedMap = new Map<string, Sale>();
+    for (const s of (cloudFetched || [])) {
+      if (s && s.id) mergedMap.set(s.id, s);
+    }
+    for (const s of localSales) {
+      if (s && s.id) {
+        const existing = mergedMap.get(s.id);
+        mergedMap.set(s.id, existing ? { ...existing, ...s } : s);
+      }
+    }
+
+    return filterAndSort(Array.from(mergedMap.values()));
+  }
+
   public async getPaginatedSales(options: {
     limitCount?: number;
     lastTimestamp?: number;
@@ -2574,20 +3102,66 @@ export class Database {
     status?: string;
     search?: string;
   }) {
-    // Usar prioritariamente el catálogo completo en memoria (5,303+ ventas ya reconciliadas con Firestore)
-    // para garantizar 0 lecturas innecesarias a Firestore y 100% de cobertura en fechas históricas y búsquedas.
-    if (!firestoreDb || firestoreQuotaExceeded || (this.data.sales && this.data.sales.length > 0)) {
+    const yesterdayCrStr = getCostaRicaDate(Date.now() - 24 * 60 * 60 * 1000);
+    const isRecentOnlyRange = Boolean(options.dateFrom && options.dateFrom >= yesterdayCrStr);
+
+    // Si Firestore no está disponible o el rango solicitado es únicamente Hoy/Ayer (ya en memoria), responder desde memoria
+    if (!firestoreDb || firestoreQuotaExceeded || isRecentOnlyRange) {
       return this.getLocalPaginatedSales(options);
     }
 
+    const limitCount = options.limitCount || 50;
+
+    // Si hay filtro de fechas histórico, búsqueda de texto o estado pendiente específico,
+    // consultar bajo demanda en Firestore y paginar con precisión sobre el resultado combinado.
+    if (options.dateFrom || options.dateTo || options.search || (options.status && options.status !== 'ALL')) {
+      const combined = await this.getHistoricalSales({
+        dateFrom: options.dateFrom,
+        dateTo: options.dateTo,
+        all: !options.dateFrom && !options.dateTo
+      });
+
+      let list = combined;
+      if (options.status && options.status !== 'ALL') {
+        if (options.status === 'PENDING_OFFLINE') {
+          list = list.filter(s => {
+            if (s.numericKey50 && s.numericKey50.length === 50) return false;
+            if (s.invoiceStatus === 'INVOICED') return false;
+            if (s.haciendaStatus === 'ACEPTADO_HACIENDA' || s.haciendaStatus === 'ENVIADO_PROCESANDO') return false;
+            return true;
+          });
+        } else {
+          list = list.filter(s => s.invoiceStatus === options.status);
+        }
+      }
+      if (options.search) {
+        const qStr = options.search.toLowerCase();
+        list = list.filter(s =>
+          String(s.orderNumber || '').includes(qStr) ||
+          (s.customerName || '').toLowerCase().includes(qStr) ||
+          (s.tableNumber && s.tableNumber.toLowerCase().includes(qStr)) ||
+          (s.customOrderName && s.customOrderName.toLowerCase().includes(qStr)) ||
+          (s.consecutive20 && s.consecutive20.toLowerCase().includes(qStr)) ||
+          (s.numericKey50 && s.numericKey50.includes(qStr))
+        );
+      }
+      if (options.lastTimestamp !== undefined) {
+        list = list.filter(s => (s.timestamp || 0) < options.lastTimestamp!);
+      }
+
+      const salesSlice = list.slice(0, limitCount);
+      return {
+        sales: salesSlice,
+        hasMore: list.length > limitCount,
+        lastTimestamp: salesSlice.length > 0 ? salesSlice[salesSlice.length - 1].timestamp : undefined,
+        total: list.length
+      };
+    }
+
+    // Vista "Todo el histórico" sin búsqueda: paginación directa por cursor en Firestore (solo lee 1 página a la vez)
     try {
-      const limitCount = options.limitCount || 50;
       const salesRef = collection(firestoreDb, 'sales');
       let q = query(salesRef, orderBy('timestamp', 'desc'));
-
-      if (options.status && options.status !== 'ALL' && options.status !== 'PENDING_PROCESANDO' && options.status !== 'PENDING_OFFLINE') {
-        q = query(q, where('invoiceStatus', '==', options.status));
-      }
 
       if (options.lastTimestamp !== undefined) {
         q = query(q, startAfter(options.lastTimestamp));
@@ -2596,59 +3170,45 @@ export class Database {
       q = query(q, limit(limitCount + 1));
 
       const snap = await getDocs(q);
-      const sales: Sale[] = [];
+      const fetchedSales: Sale[] = [];
       snap.forEach(docSnap => {
         if (docSnap.exists()) {
           const s = docSnap.data() as Sale;
-          if (s && (s.xmlEmitted || s.xmlHaciendaResponse)) {
-            const { xmlEmitted, xmlHaciendaResponse, ...cleanSale } = s;
-            sales.push(cleanSale as Sale);
-          } else {
-            sales.push(s);
+          if (s && s.id) {
+            if (s.xmlEmitted || s.xmlHaciendaResponse) {
+              const { xmlEmitted, xmlHaciendaResponse, ...cleanSale } = s;
+              fetchedSales.push(cleanSale as Sale);
+            } else {
+              fetchedSales.push(s);
+            }
           }
         }
       });
 
-      const hasMore = sales.length > limitCount;
-      if (hasMore) {
-        sales.pop();
-      }
+      const hasMore = fetchedSales.length > limitCount;
+      const pageItems = hasMore ? fetchedSales.slice(0, limitCount) : fetchedSales;
 
-      let filteredSales = sales;
-      if (options.dateFrom) {
-        filteredSales = filteredSales.filter(s => {
-          const d = s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : '');
-          return d >= options.dateFrom!;
-        });
-      }
-      if (options.dateTo) {
-        filteredSales = filteredSales.filter(s => {
-          const d = s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : '');
-          return d <= options.dateTo!;
-        });
-      }
-      if (options.status === 'PENDING_OFFLINE') {
-        filteredSales = filteredSales.filter(s => {
-          if (s.numericKey50 && s.numericKey50.length === 50) return false;
-          if (s.invoiceStatus === 'INVOICED') return false;
-          if (s.haciendaStatus === 'ACEPTADO_HACIENDA' || s.haciendaStatus === 'ENVIADO_PROCESANDO') return false;
-          return true;
-        });
-      }
-      if (options.search) {
-        const qStr = options.search.toLowerCase();
-        filteredSales = filteredSales.filter(s => 
-          s.orderNumber.toString().includes(qStr) ||
-          s.customerName.toLowerCase().includes(qStr) ||
-          (s.consecutive20 && s.consecutive20.toLowerCase().includes(qStr)) ||
-          (s.numericKey50 && s.numericKey50.includes(qStr))
-        );
+      // En la primera página, fusionar ventas recientes en memoria por si alguna aún no ha terminado de reflejarse en Firestore
+      let finalSlice = pageItems;
+      if (options.lastTimestamp === undefined) {
+        const mergedMap = new Map<string, Sale>();
+        for (const s of pageItems) mergedMap.set(s.id, s);
+        const minPageTs = pageItems.length > 0 ? (pageItems[pageItems.length - 1].timestamp || 0) : 0;
+        for (const localS of this.getSales()) {
+          if (localS && localS.id && ((localS.timestamp || 0) >= minPageTs || minPageTs === 0)) {
+            const ex = mergedMap.get(localS.id);
+            mergedMap.set(localS.id, ex ? { ...ex, ...localS } : localS);
+          }
+        }
+        finalSlice = Array.from(mergedMap.values())
+          .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+          .slice(0, limitCount);
       }
 
       return {
-        sales: filteredSales,
+        sales: finalSlice,
         hasMore,
-        lastTimestamp: sales.length > 0 ? sales[sales.length - 1].timestamp : undefined
+        lastTimestamp: finalSlice.length > 0 ? finalSlice[finalSlice.length - 1].timestamp : undefined
       };
     } catch (err: any) {
       console.warn('⚠️ Error querying paginated sales from Firestore, falling back to local:', err);
@@ -2658,6 +3218,25 @@ export class Database {
 
   public getSaleById(id: string): Sale | undefined {
     return this.data.sales.find(s => s.id === id);
+  }
+
+  public async getSaleByIdAsync(id: string): Promise<Sale | undefined> {
+    const localSale = this.getSaleById(id);
+    if (localSale) return localSale;
+    if (!id || !firestoreDb || firestoreQuotaExceeded) return undefined;
+    try {
+      const snap = await getDoc(doc(firestoreDb, 'sales', id));
+      if (snap.exists()) {
+        const s = snap.data() as Sale;
+        if (s && s.id) {
+          const { xmlEmitted, xmlHaciendaResponse, ...cleanSale } = s;
+          return cleanSale as Sale;
+        }
+      }
+    } catch (err: any) {
+      console.warn('⚠️ Error consultando venta histórica en Firestore:', err?.message || err);
+    }
+    return undefined;
   }
 
   /**
@@ -2741,6 +3320,7 @@ export class Database {
         updatedAt: new Date().toISOString()
       };
       const updatedSale = this.data.sales[existingIndex];
+      this.invalidateHistoricalSalesCache();
       if (firestoreDb && !firestoreQuotaExceeded && updatedSale.id) {
         try {
           const saleRef = doc(firestoreDb, 'sales', updatedSale.id);
@@ -2806,6 +3386,7 @@ export class Database {
     }
 
     this.data.sales.unshift(sale);
+    this.invalidateHistoricalSalesCache();
 
     // Actualizar y conciliar inmediatamente el turno de caja considerando esta venta
     if (this.data.currentCashRegister) {
@@ -3181,6 +3762,7 @@ export class Database {
 
     Object.assign(sale, updates);
     sale.updatedAt = new Date().toISOString();
+    this.invalidateHistoricalSalesCache();
 
     // Si se actualizó orderStatus, sincronizar comanda de cocina asociada
     if (updates.orderStatus && this.data.kitchenOrders) {
@@ -4052,6 +4634,179 @@ export class Database {
     return `${countryCode}${day}${month}${year}${cleanTaxId}${cleanConsecutive}${cleanSituation}${securityCode}`;
   }
 
+  private buildElectronicDocFromSale(sale: Sale): ElectronicDocument | null {
+    if (!sale) return null;
+    const sDate = sale.date || (sale.timestamp ? getCostaRicaDate(sale.timestamp) : '');
+
+    if (sale.numericKey50 && sale.consecutive20) {
+      return {
+        id: `doc-${sale.id}`,
+        saleId: sale.id,
+        numericKey: sale.numericKey50,
+        consecutive: sale.consecutive20,
+        documentType: (sale.electronicDocumentType as any) || (sale.customerIdentification ? '01' : '04'),
+        issueDate: sale.date ? `${sale.date}T${sale.time || '12:00:00'}` : new Date(sale.timestamp || Date.now()).toISOString(),
+        saleDate: sDate || undefined,
+        orderNumber: sale.orderNumber,
+        economicActivity: this.data.restaurantInfo?.economicActivity || '561011',
+        status: sale.haciendaStatus || (sale.invoiceStatus === 'INVOICED' ? 'ENVIADO_PROCESANDO' : 'ACEPTADO_HACIENDA'),
+        statusDescription: sale.haciendaResponseMessage || 'Documento emitido ante Hacienda',
+        currency: 'CRC',
+        issuer: {
+          name: this.data.restaurantInfo?.name || 'Pollo Frito Sabor Cervanteño',
+          commercialName: this.data.restaurantInfo?.commercialName || this.data.restaurantInfo?.name || 'Pollo Frito Sabor Cervanteño',
+          identificationNumber: this.data.restaurantInfo?.taxId || '302680311',
+          identificationType: (this.data.restaurantInfo?.identificationType as any) || '01',
+          phone: this.data.restaurantInfo?.phone || '25347852',
+          email: this.data.restaurantInfo?.email || 'facturacion@saborcervanteno.com',
+          province: this.data.restaurantInfo?.province || '3',
+          canton: this.data.restaurantInfo?.canton || '02',
+          district: this.data.restaurantInfo?.district || '01',
+          address: this.data.restaurantInfo?.location || '100 Oeste de Super Pino Birrisito',
+          economicActivity: this.data.restaurantInfo?.economicActivity || '561011'
+        },
+        receiver: {
+          name: sale.customerName || 'Consumidor Final',
+          identificationNumber: sale.customerIdentification || undefined,
+          identificationType: sale.customerIdentification ? (sale.customerIdentification.length === 10 ? '02' : '01') : undefined,
+          email: sale.customerEmail || undefined,
+          phone: sale.customerPhone || undefined
+        },
+        lines: (sale.items || []).map((item, idx) => {
+          const rate = (item.taxRate !== undefined && item.taxRate > 1) ? (item.taxRate / 100) : (item.taxRate ?? 0.13);
+          const isWithTax = item.isPriceWithTax ?? true;
+          const breakdown = calculateFiscalPriceBreakdown(item.price || 0, rate, isWithTax);
+          const unitPrice = breakdown.netPrice;
+          const subtotal = Number((breakdown.netPrice * (item.quantity || 1)).toFixed(5));
+          const taxAmount = Number((breakdown.taxAmount * (item.quantity || 1)).toFixed(5));
+          const totalLine = Number((breakdown.totalPrice * (item.quantity || 1)).toFixed(5));
+
+          return {
+            lineNumber: idx + 1,
+            productId: (item as any).productId || (item as any).id || `prod-${idx + 1}`,
+            internalCode: (item as any).productId || `INT-${idx + 1}`,
+            cabysCode: (item as any).cabysCode || '6331000000000',
+            description: item.name || 'Consumo Restaurante',
+            quantity: item.quantity || 1,
+            unitOfMeasure: 'Unid',
+            unitPrice,
+            discount: 0,
+            subtotal,
+            taxCode: '01',
+            taxRate: rate * 100,
+            taxAmount,
+            totalLine
+          };
+        }),
+        subtotal: sale.subtotal || sale.total,
+        taxTotal: sale.taxTotal || 0,
+        discountTotal: sale.discount || 0,
+        total: sale.total || 0,
+        paymentMethods: (sale.payments || []).map(p => ({
+          method: p.method || 'CASH',
+          amount: p.amount || sale.total
+        })),
+        xmlGenerated: sale.xmlEmitted,
+        xmlResponseHacienda: sale.xmlHaciendaResponse,
+        retryAttempts: 0,
+        isContingency: false,
+        createdBy: sale.cashierName || 'Cajero Principal',
+        createdAt: sale.createdAt || new Date(sale.timestamp || Date.now()).toISOString(),
+        updatedAt: sale.updatedAt || new Date().toISOString()
+      };
+    }
+
+    if (!sale.id) return null;
+    if (sale.haciendaStatus === 'RECHAZADO_HACIENDA') return null;
+
+    const FISCAL_RULES_START_DATE = '2026-10-23';
+    const rawYesterdayCrStr = getCostaRicaDate(Date.now() - 24 * 60 * 60 * 1000);
+    const rawOneWeekAgoCrStr = getCostaRicaDate(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const yesterdayCrStr = rawYesterdayCrStr < FISCAL_RULES_START_DATE ? FISCAL_RULES_START_DATE : rawYesterdayCrStr;
+    const oneWeekAgoCrStr = rawOneWeekAgoCrStr < FISCAL_RULES_START_DATE ? FISCAL_RULES_START_DATE : rawOneWeekAgoCrStr;
+    const isFE = sale.electronicDocumentType === '01' || Boolean(sale.customerIdentification && sale.customerIdentification !== '000000000' && sale.customerId !== 'cust-final');
+    const cutoffStr = isFE ? oneWeekAgoCrStr : yesterdayCrStr;
+    const isExpired = sale.haciendaStatus === 'CONTINGENCIA_VENCIDA' || Boolean(!sDate || sDate < cutoffStr);
+
+    return {
+      id: `pending-${sale.id}`,
+      saleId: sale.id,
+      numericKey: isExpired ? `EXPIRADO-ORDEN-${sale.orderNumber}` : `PENDIENTE-ORDEN-${sale.orderNumber}`,
+      consecutive: `ORDEN-#${sale.orderNumber}`,
+      documentType: (sale.electronicDocumentType as any) || (sale.customerIdentification ? '01' : '04'),
+      issueDate: sale.date ? `${sale.date}T${sale.time || '12:00:00'}` : new Date(sale.timestamp || Date.now()).toISOString(),
+      saleDate: sDate || undefined,
+      orderNumber: sale.orderNumber,
+      economicActivity: this.data.restaurantInfo?.economicActivity || '561011',
+      status: isExpired ? 'CONTINGENCIA_VENCIDA' : ((sale.haciendaStatus as any) || 'CONTINGENCIA_PENDIENTE'),
+      statusDescription: isExpired
+        ? (isFE ? 'No se pudo procesar / Expirado (plazo mayor a 1 semana)' : 'No se pudo procesar / Expirado (plazo mayor a 2 días)')
+        : (sale.haciendaResponseMessage || 'Venta registrada sin conexión / Pendiente de transmisión a Hacienda'),
+      currency: 'CRC',
+      issuer: {
+        name: this.data.restaurantInfo?.name || 'Pollo Frito Sabor Cervanteño',
+        commercialName: this.data.restaurantInfo?.commercialName || this.data.restaurantInfo?.name || 'Pollo Frito Sabor Cervanteño',
+        identificationNumber: this.data.restaurantInfo?.taxId || '302680311',
+        identificationType: (this.data.restaurantInfo?.identificationType as any) || '01',
+        phone: this.data.restaurantInfo?.phone || '25347852',
+        email: this.data.restaurantInfo?.email || 'facturacion@saborcervanteno.com',
+        province: this.data.restaurantInfo?.province || '3',
+        canton: this.data.restaurantInfo?.canton || '02',
+        district: this.data.restaurantInfo?.district || '01',
+        address: this.data.restaurantInfo?.location || '100 Oeste de Super Pino Birrisito',
+        economicActivity: this.data.restaurantInfo?.economicActivity || '561011'
+      },
+      receiver: {
+        name: sale.customerName || 'Consumidor Final',
+        identificationNumber: sale.customerIdentification || undefined,
+        identificationType: sale.customerIdentification ? (sale.customerIdentification.length === 10 ? '02' : '01') : undefined,
+        email: sale.customerEmail || undefined,
+        phone: sale.customerPhone || undefined
+      },
+      lines: (sale.items || []).map((item, idx) => {
+        const rate = (item.taxRate !== undefined && item.taxRate > 1) ? (item.taxRate / 100) : (item.taxRate ?? 0.13);
+        const isWithTax = item.isPriceWithTax ?? true;
+        const breakdown = calculateFiscalPriceBreakdown(item.price || 0, rate, isWithTax);
+        const unitPrice = breakdown.netPrice;
+        const subtotal = Number((breakdown.netPrice * (item.quantity || 1)).toFixed(5));
+        const taxAmount = Number((breakdown.taxAmount * (item.quantity || 1)).toFixed(5));
+        const totalLine = Number((breakdown.totalPrice * (item.quantity || 1)).toFixed(5));
+
+        return {
+          lineNumber: idx + 1,
+          productId: (item as any).productId || (item as any).id || `prod-${idx + 1}`,
+          internalCode: (item as any).productId || `INT-${idx + 1}`,
+          cabysCode: (item as any).cabysCode || '6331000000000',
+          description: item.name || 'Consumo Restaurante',
+          quantity: item.quantity || 1,
+          unitOfMeasure: 'Unid',
+          unitPrice,
+          discount: 0,
+          subtotal,
+          taxCode: '01',
+          taxRate: rate * 100,
+          taxAmount,
+          totalLine
+        };
+      }),
+      subtotal: sale.subtotal || sale.total,
+      taxTotal: sale.taxTotal || 0,
+      discountTotal: sale.discount || 0,
+      total: sale.total || 0,
+      paymentMethods: (sale.payments || []).map(p => ({
+        method: p.method || 'CASH',
+        amount: p.amount || sale.total
+      })),
+      xmlGenerated: undefined,
+      xmlResponseHacienda: undefined,
+      retryAttempts: 0,
+      isContingency: true,
+      createdBy: sale.cashierName || 'Cajero Principal',
+      createdAt: sale.createdAt || new Date(sale.timestamp || Date.now()).toISOString(),
+      updatedAt: sale.updatedAt || new Date().toISOString()
+    };
+  }
+
   public getElectronicDocuments(): ElectronicDocument[] {
     const currentSalesCount = this.data.sales?.length || 0;
     if (this.cachedElectronicDocs && this.lastSalesCount === currentSalesCount) {
@@ -4092,14 +4847,13 @@ export class Database {
       this.data.electronicDocuments = cleanDocs;
     }
 
-    // 2. Escanear el histórico completo de ventas para asegurar que ninguna venta emitida quede excluida
+    // 2. Escanear ventas recientes en memoria para asegurar que ninguna venta emitida quede excluida
     (this.data.sales || []).forEach(sale => {
       if (sale && sale.numericKey50 && sale.consecutive20) {
         const key = sale.numericKey50;
         const existingDoc = docMap.get(key);
 
         if (existingDoc) {
-          // Sincronizar estado más reciente si la venta fue confirmada ante Hacienda
           if (sale.haciendaStatus && sale.haciendaStatus !== existingDoc.status) {
             existingDoc.status = sale.haciendaStatus;
             existingDoc.statusDescription = sale.haciendaResponseMessage || existingDoc.statusDescription;
@@ -4111,186 +4865,22 @@ export class Database {
             existingDoc.xmlResponseHacienda = sale.xmlHaciendaResponse;
           }
         } else {
-          // Reconstruir registro de comprobante electrónico a partir de la venta emitida
-          const newDoc: ElectronicDocument = {
-            id: `doc-${sale.id}`,
-            saleId: sale.id,
-            numericKey: sale.numericKey50,
-            consecutive: sale.consecutive20,
-            documentType: (sale.electronicDocumentType as any) || (sale.customerIdentification ? '01' : '04'),
-            issueDate: sale.date ? `${sale.date}T${sale.time || '12:00:00'}` : new Date().toISOString(),
-            economicActivity: this.data.restaurantInfo?.economicActivity || '561011',
-            status: sale.haciendaStatus || (sale.invoiceStatus === 'INVOICED' ? 'ENVIADO_PROCESANDO' : 'ACEPTADO_HACIENDA'),
-            statusDescription: sale.haciendaResponseMessage || 'Documento emitido ante Hacienda',
-            currency: 'CRC',
-            issuer: {
-              name: this.data.restaurantInfo?.name || 'Pollo Frito Sabor Cervanteño',
-              commercialName: this.data.restaurantInfo?.commercialName || this.data.restaurantInfo?.name || 'Pollo Frito Sabor Cervanteño',
-              identificationNumber: this.data.restaurantInfo?.taxId || '302680311',
-              identificationType: (this.data.restaurantInfo?.identificationType as any) || '01',
-              phone: this.data.restaurantInfo?.phone || '25347852',
-              email: this.data.restaurantInfo?.email || 'facturacion@saborcervanteno.com',
-              province: this.data.restaurantInfo?.province || '3',
-              canton: this.data.restaurantInfo?.canton || '02',
-              district: this.data.restaurantInfo?.district || '01',
-              address: this.data.restaurantInfo?.location || '100 Oeste de Super Pino Birrisito',
-              economicActivity: this.data.restaurantInfo?.economicActivity || '561011'
-            },
-            receiver: {
-              name: sale.customerName || 'Consumidor Final',
-              identificationNumber: sale.customerIdentification || undefined,
-              identificationType: sale.customerIdentification ? (sale.customerIdentification.length === 10 ? '02' : '01') : undefined,
-              email: sale.customerEmail || undefined,
-              phone: sale.customerPhone || undefined
-            },
-            lines: (sale.items || []).map((item, idx) => {
-              const rate = (item.taxRate !== undefined && item.taxRate > 1) ? (item.taxRate / 100) : (item.taxRate ?? 0.13);
-              const isWithTax = item.isPriceWithTax ?? true;
-              const breakdown = calculateFiscalPriceBreakdown(item.price || 0, rate, isWithTax);
-              const unitPrice = breakdown.netPrice;
-              const subtotal = Number((breakdown.netPrice * (item.quantity || 1)).toFixed(5));
-              const taxAmount = Number((breakdown.taxAmount * (item.quantity || 1)).toFixed(5));
-              const totalLine = Number((breakdown.totalPrice * (item.quantity || 1)).toFixed(5));
-
-              return {
-                lineNumber: idx + 1,
-                productId: (item as any).productId || (item as any).id || `prod-${idx + 1}`,
-                internalCode: (item as any).productId || `INT-${idx + 1}`,
-                cabysCode: (item as any).cabysCode || '6331000000000',
-                description: item.name || 'Consumo Restaurante',
-                quantity: item.quantity || 1,
-                unitOfMeasure: 'Unid',
-                unitPrice,
-                discount: 0,
-                subtotal,
-                taxCode: '01',
-                taxRate: rate * 100,
-                taxAmount,
-                totalLine
-              };
-            }),
-            subtotal: sale.subtotal || sale.total,
-            taxTotal: sale.taxTotal || 0,
-            discountTotal: sale.discount || 0,
-            total: sale.total || 0,
-            paymentMethods: (sale.payments || []).map(p => ({
-              method: p.method || 'CASH',
-              amount: p.amount || sale.total
-            })),
-            xmlGenerated: sale.xmlEmitted,
-            xmlResponseHacienda: sale.xmlHaciendaResponse,
-            retryAttempts: 0,
-            isContingency: false,
-            createdBy: sale.cashierName || 'Cajero Principal',
-            createdAt: sale.createdAt || new Date().toISOString(),
-            updatedAt: sale.updatedAt || new Date().toISOString()
-          };
-          docMap.set(key, newDoc);
+          const newDoc = this.buildElectronicDocFromSale(sale);
+          if (newDoc) docMap.set(key, newDoc);
         }
       } else if (sale && sale.id) {
-        // Venta cobrada sin clave de Hacienda o en modo Offline
         if (sale.numericKey50 && (sale.invoiceStatus === 'INVOICED' || sale.haciendaStatus === 'ACEPTADO_HACIENDA')) {
           return;
         }
-        if (sale.haciendaStatus === 'RECHAZADO_HACIENDA') {
-          return;
-        }
-        const FISCAL_RULES_START_DATE = '2026-10-23';
-        const rawYesterdayCrStr = getCostaRicaDate(Date.now() - 24 * 60 * 60 * 1000);
-        const rawOneWeekAgoCrStr = getCostaRicaDate(Date.now() - 7 * 24 * 60 * 60 * 1000);
-        const yesterdayCrStr = rawYesterdayCrStr < FISCAL_RULES_START_DATE ? FISCAL_RULES_START_DATE : rawYesterdayCrStr;
-        const oneWeekAgoCrStr = rawOneWeekAgoCrStr < FISCAL_RULES_START_DATE ? FISCAL_RULES_START_DATE : rawOneWeekAgoCrStr;
-        const sDate = sale.date || (sale.timestamp ? getCostaRicaDate(sale.timestamp) : '');
-        const isFE = sale.electronicDocumentType === '01' || Boolean(sale.customerIdentification && sale.customerIdentification !== '000000000' && sale.customerId !== 'cust-final');
-        const cutoffStr = isFE ? oneWeekAgoCrStr : yesterdayCrStr;
-        const isExpired = sale.haciendaStatus === 'CONTINGENCIA_VENCIDA' || Boolean(!sDate || sDate < cutoffStr);
-
         const pendingKey = `pending-${sale.id}`;
         if (!docMap.has(pendingKey) && !docMap.has(sale.id)) {
-          const pendingDoc: ElectronicDocument = {
-            id: pendingKey,
-            saleId: sale.id,
-            numericKey: isExpired ? `EXPIRADO-ORDEN-${sale.orderNumber}` : `PENDIENTE-ORDEN-${sale.orderNumber}`,
-            consecutive: `ORDEN-#${sale.orderNumber}`,
-            documentType: (sale.electronicDocumentType as any) || (sale.customerIdentification ? '01' : '04'),
-            issueDate: sale.date ? `${sale.date}T${sale.time || '12:00:00'}` : new Date(sale.timestamp || Date.now()).toISOString(),
-            saleDate: sDate || undefined,
-            orderNumber: sale.orderNumber,
-            economicActivity: this.data.restaurantInfo?.economicActivity || '561011',
-            status: isExpired ? 'CONTINGENCIA_VENCIDA' : ((sale.haciendaStatus as any) || 'CONTINGENCIA_PENDIENTE'),
-            statusDescription: isExpired
-              ? (isFE ? 'No se pudo procesar / Expirado (plazo mayor a 1 semana)' : 'No se pudo procesar / Expirado (plazo mayor a 2 días)')
-              : (sale.haciendaResponseMessage || 'Venta registrada sin conexión / Pendiente de transmisión a Hacienda'),
-            currency: 'CRC',
-            issuer: {
-              name: this.data.restaurantInfo?.name || 'Pollo Frito Sabor Cervanteño',
-              commercialName: this.data.restaurantInfo?.commercialName || this.data.restaurantInfo?.name || 'Pollo Frito Sabor Cervanteño',
-              identificationNumber: this.data.restaurantInfo?.taxId || '302680311',
-              identificationType: (this.data.restaurantInfo?.identificationType as any) || '01',
-              phone: this.data.restaurantInfo?.phone || '25347852',
-              email: this.data.restaurantInfo?.email || 'facturacion@saborcervanteno.com',
-              province: this.data.restaurantInfo?.province || '3',
-              canton: this.data.restaurantInfo?.canton || '02',
-              district: this.data.restaurantInfo?.district || '01',
-              address: this.data.restaurantInfo?.location || '100 Oeste de Super Pino Birrisito',
-              economicActivity: this.data.restaurantInfo?.economicActivity || '561011'
-            },
-            receiver: {
-              name: sale.customerName || 'Consumidor Final',
-              identificationNumber: sale.customerIdentification || undefined,
-              identificationType: sale.customerIdentification ? (sale.customerIdentification.length === 10 ? '02' : '01') : undefined,
-              email: sale.customerEmail || undefined,
-              phone: sale.customerPhone || undefined
-            },
-            lines: (sale.items || []).map((item, idx) => {
-              const rate = (item.taxRate !== undefined && item.taxRate > 1) ? (item.taxRate / 100) : (item.taxRate ?? 0.13);
-              const isWithTax = item.isPriceWithTax ?? true;
-              const breakdown = calculateFiscalPriceBreakdown(item.price || 0, rate, isWithTax);
-              const unitPrice = breakdown.netPrice;
-              const subtotal = Number((breakdown.netPrice * (item.quantity || 1)).toFixed(5));
-              const taxAmount = Number((breakdown.taxAmount * (item.quantity || 1)).toFixed(5));
-              const totalLine = Number((breakdown.totalPrice * (item.quantity || 1)).toFixed(5));
-
-              return {
-                lineNumber: idx + 1,
-                productId: (item as any).productId || (item as any).id || `prod-${idx + 1}`,
-                internalCode: (item as any).productId || `INT-${idx + 1}`,
-                cabysCode: (item as any).cabysCode || '6331000000000',
-                description: item.name || 'Consumo Restaurante',
-                quantity: item.quantity || 1,
-                unitOfMeasure: 'Unid',
-                unitPrice,
-                discount: 0,
-                subtotal,
-                taxCode: '01',
-                taxRate: rate * 100,
-                taxAmount,
-                totalLine
-              };
-            }),
-            subtotal: sale.subtotal || sale.total,
-            taxTotal: sale.taxTotal || 0,
-            discountTotal: sale.discount || 0,
-            total: sale.total || 0,
-            paymentMethods: (sale.payments || []).map(p => ({
-              method: p.method || 'CASH',
-              amount: p.amount || sale.total
-            })),
-            xmlGenerated: undefined,
-            xmlResponseHacienda: undefined,
-            retryAttempts: 0,
-            isContingency: true,
-            createdBy: sale.cashierName || 'Cajero Principal',
-            createdAt: sale.createdAt || new Date(sale.timestamp || Date.now()).toISOString(),
-            updatedAt: sale.updatedAt || new Date().toISOString()
-          };
-          docMap.set(pendingKey, pendingDoc);
+          const pendingDoc = this.buildElectronicDocFromSale(sale);
+          if (pendingDoc) docMap.set(pendingKey, pendingDoc);
         }
       }
     });
 
     const allDocs = Array.from(docMap.values());
-    // Ordenar de más reciente a más antiguo por fecha de emisión / consecutivo
     allDocs.sort((a, b) => {
       const timeA = new Date(a.issueDate || a.createdAt || 0).getTime();
       const timeB = new Date(b.issueDate || b.createdAt || 0).getTime();
@@ -4310,6 +4900,474 @@ export class Database {
   public invalidateElectronicDocsCache(): void {
     this.cachedElectronicDocs = null;
     this.lastSalesCount = -1;
+    this.historicalDocsCache.clear();
+  }
+
+  /**
+   * Consulta comprobantes electrónicos históricos bajo demanda directamente desde Firestore (Subparte 2B),
+   * combinando la colección 'electronic_documents' con las ventas históricas en 'sales'
+   * sin almacenar XMLs pesados en la caché de listados para cuidar la memoria RAM.
+   */
+  public async getHistoricalElectronicDocuments(options: {
+    dateFrom?: string;
+    dateTo?: string;
+    all?: boolean;
+    dateMode?: string;
+  } = {}): Promise<ElectronicDocument[]> {
+    const yesterdayCrStr = getCostaRicaDate(Date.now() - 24 * 60 * 60 * 1000);
+    const localDocs = this.getElectronicDocuments();
+
+    // Si todo el rango consultado es únicamente Hoy/Ayer (ya cargado en memoria), responder sin leer Firestore
+    if (!options.all && options.dateFrom && options.dateFrom >= yesterdayCrStr) {
+      return localDocs;
+    }
+
+    if (!firestoreDb || firestoreQuotaExceeded) {
+      return localDocs;
+    }
+
+    const shiftIsoDate = (dateStr: string, deltaDays: number): string => {
+      const parts = dateStr.split('-').map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) return dateStr;
+      const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
+      return d.toISOString().slice(0, 10);
+    };
+
+    const isFullQuery = Boolean(options.all || (!options.dateFrom && !options.dateTo));
+    const cacheKey = `${isFullQuery ? 'ALL' : 'RANGE'}|${options.dateFrom || ''}|${options.dateTo || ''}|${options.dateMode || 'saleDate'}`;
+    const cached = this.historicalDocsCache.get(cacheKey);
+    const now = Date.now();
+
+    if (cached && now - cached.ts < 60000) {
+      // Fusionar con documentos locales recientes por si hubo emisiones en los últimos segundos
+      const mergedCached = new Map<string, ElectronicDocument>();
+      for (const d of cached.docs) {
+        const k = d.numericKey || d.id;
+        if (k) mergedCached.set(k, d);
+      }
+      for (const d of localDocs) {
+        const k = d.numericKey || d.id;
+        if (k) mergedCached.set(k, d);
+      }
+      return Array.from(mergedCached.values());
+    }
+
+    try {
+      const docsPromise = (async (): Promise<ElectronicDocument[]> => {
+        const list: ElectronicDocument[] = [];
+        const onDocsBatch = (batch: Array<{ id: string; data: ElectronicDocument }>) => {
+          for (const { id: docId, data: rawDoc } of batch) {
+            const k = rawDoc.numericKey || rawDoc.id || docId;
+            if (k) {
+              const {
+                xmlGenerated,
+                xmlResponseHacienda,
+                diagnosticLogs,
+                lastQueryRawResponse,
+                sendResponseRaw,
+                ...lightDoc
+              } = rawDoc as any;
+              list.push({
+                ...lightDoc,
+                hasXmlGenerated: Boolean(xmlGenerated || lightDoc.hasXmlGenerated),
+                hasXmlResponse: Boolean(xmlResponseHacienda || lightDoc.hasXmlResponse)
+              });
+            }
+          }
+        };
+
+        if (!isFullQuery && options.dateFrom && options.dateTo) {
+          const extraDays = options.dateMode === 'issueDate' ? 1 : 10;
+          await this.fetchDateRangePartitioned<ElectronicDocument>({
+            collectionName: 'electronic_documents',
+            dateField: 'issueDate',
+            dateFrom: shiftIsoDate(options.dateFrom, -1),
+            dateTo: shiftIsoDate(options.dateTo, extraDays),
+            upperBoundSuffix: '\uf8ff',
+            initialBatchSize: 200,
+            maxParallelChunks: 8,
+            onBatch: onDocsBatch
+          });
+        } else if (isFullQuery) {
+          await this.fetchAllPartitioned<ElectronicDocument>({
+            collectionName: 'electronic_documents',
+            dateField: 'issueDate',
+            upperBoundSuffix: '\uf8ff',
+            initialBatchSize: 200,
+            maxParallelChunks: 8,
+            onBatch: onDocsBatch
+          });
+        } else {
+          const constraints: any[] = [];
+          if (options.dateFrom) {
+            constraints.push(where('issueDate', '>=', shiftIsoDate(options.dateFrom, -1)));
+          }
+          if (options.dateTo) {
+            const extraDays = options.dateMode === 'issueDate' ? 1 : 10;
+            constraints.push(where('issueDate', '<=', `${shiftIsoDate(options.dateTo, extraDays)}\uf8ff`));
+          }
+          await this.fetchCollectionBatched<ElectronicDocument>({
+            collectionName: 'electronic_documents',
+            constraints,
+            orderField: 'issueDate',
+            initialBatchSize: 200,
+            onBatch: onDocsBatch
+          });
+        }
+        return list;
+      })();
+
+      const salesPromise = this.getHistoricalSales({
+        dateFrom: options.dateFrom,
+        dateTo: options.dateTo,
+        all: isFullQuery
+      });
+
+      const [cloudDocs, historicalSales] = await Promise.all([docsPromise, salesPromise]);
+
+      const salesMap = new Map<string, Sale>();
+      const invoicedSaleIds = new Set<string>();
+      const invoicedOrderNumbers = new Set<number>();
+
+      for (const sale of historicalSales) {
+        if (sale && sale.id) {
+          salesMap.set(sale.id, sale);
+          if (sale.numericKey50 && sale.consecutive20 && (sale.invoiceStatus === 'INVOICED' || sale.haciendaStatus === 'ACEPTADO_HACIENDA')) {
+            invoicedSaleIds.add(sale.id);
+            if (sale.orderNumber) invoicedOrderNumbers.add(sale.orderNumber);
+          }
+        }
+      }
+
+      const docMap = new Map<string, ElectronicDocument>();
+
+      const upsertDoc = (d: ElectronicDocument) => {
+        if (!d) return;
+        const isPlaceholder = (d.numericKey && d.numericKey.startsWith('PENDIENTE')) || (d.id && d.id.startsWith('pending-'));
+        if (isPlaceholder) {
+          if (d.saleId && invoicedSaleIds.has(d.saleId)) return;
+          const numMatch = (d.consecutive || d.numericKey || '').match(/\d+/);
+          if (numMatch && invoicedOrderNumbers.has(parseInt(numMatch[0], 10))) return;
+        }
+        const k = d.numericKey || d.id;
+        if (!k) return;
+
+        const linkedSale = d.saleId ? salesMap.get(d.saleId) : undefined;
+        const saleDate = linkedSale
+          ? (linkedSale.date || (linkedSale.timestamp ? getCostaRicaDate(linkedSale.timestamp) : undefined))
+          : undefined;
+        const enriched: ElectronicDocument = {
+          ...d,
+          saleDate: saleDate || d.saleDate,
+          orderNumber: linkedSale?.orderNumber || d.orderNumber
+        };
+        const existing = docMap.get(k);
+        if (existing) {
+          docMap.set(k, {
+            ...existing,
+            ...enriched,
+            hasXmlGenerated: Boolean((existing as any).hasXmlGenerated || (enriched as any).hasXmlGenerated || existing.xmlGenerated || enriched.xmlGenerated),
+            hasXmlResponse: Boolean((existing as any).hasXmlResponse || (enriched as any).hasXmlResponse || existing.xmlResponseHacienda || enriched.xmlResponseHacienda)
+          } as ElectronicDocument);
+        } else {
+          docMap.set(k, enriched);
+        }
+      };
+
+      for (const d of cloudDocs) upsertDoc(d);
+
+      for (const sale of historicalSales) {
+        if (sale && sale.numericKey50 && sale.consecutive20) {
+          const existing = docMap.get(sale.numericKey50);
+          if (existing) {
+            if (sale.haciendaStatus && sale.haciendaStatus !== existing.status) {
+              existing.status = sale.haciendaStatus;
+              existing.statusDescription = sale.haciendaResponseMessage || existing.statusDescription;
+            }
+          } else {
+            const built = this.buildElectronicDocFromSale(sale);
+            if (built) upsertDoc(built);
+          }
+        } else if (sale && sale.id) {
+          if (sale.numericKey50 && (sale.invoiceStatus === 'INVOICED' || sale.haciendaStatus === 'ACEPTADO_HACIENDA')) {
+            continue;
+          }
+          const pendingKey = `pending-${sale.id}`;
+          if (!docMap.has(pendingKey) && !docMap.has(sale.id)) {
+            const built = this.buildElectronicDocFromSale(sale);
+            if (built) upsertDoc(built);
+          }
+        }
+      }
+
+      const cachedResult = Array.from(docMap.values()).map(d => {
+        const {
+          xmlGenerated,
+          xmlResponseHacienda,
+          diagnosticLogs,
+          lastQueryRawResponse,
+          sendResponseRaw,
+          ...light
+        } = d as any;
+        return {
+          ...light,
+          hasXmlGenerated: Boolean(xmlGenerated || light.hasXmlGenerated),
+          hasXmlResponse: Boolean(xmlResponseHacienda || light.hasXmlResponse)
+        } as ElectronicDocument;
+      });
+
+      if (this.historicalDocsCache.size >= 6) {
+        const oldestKey = this.historicalDocsCache.keys().next().value;
+        if (oldestKey) this.historicalDocsCache.delete(oldestKey);
+      }
+      this.historicalDocsCache.set(cacheKey, { ts: now, docs: cachedResult });
+
+      // Combinar resultado histórico con memoria local actual (local prevalece para hoy/ayer)
+      const finalMap = new Map<string, ElectronicDocument>();
+      for (const d of cachedResult) {
+        const k = d.numericKey || d.id;
+        if (k) finalMap.set(k, d);
+      }
+      for (const d of localDocs) {
+        const k = d.numericKey || d.id;
+        if (k) finalMap.set(k, d);
+      }
+      return Array.from(finalMap.values());
+    } catch (err: any) {
+      console.warn('⚠️ Error consultando comprobantes históricos en Firestore, usando memoria local:', err?.message || err);
+      return localDocs;
+    }
+  }
+
+  /**
+   * Construye bajo demanda el paquete histórico de respaldo (Parte 3) para un mes o rango de fechas,
+   * leyendo ventas, comprobantes y XMLs desde Firestore + disco local sin retener XMLs pesados en RAM.
+   */
+  public async getHistoricalBackupData(options: {
+    dateFrom: string;
+    dateTo: string;
+  }): Promise<{
+    sales: Sale[];
+    electronicDocuments: ElectronicDocument[];
+    xmlFiles: Array<{ folder: 'xml_emitidos' | 'xml_hacienda'; filename: string; content: string }>;
+  }> {
+    const { dateFrom, dateTo } = options;
+    const yesterdayCrStr = getCostaRicaDate(Date.now() - 24 * 60 * 60 * 1000);
+    const isRecentOnlyRange = dateFrom >= yesterdayCrStr;
+
+    const shiftIsoDate = (dateStr: string, deltaDays: number): string => {
+      const parts = dateStr.split('-').map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) return dateStr;
+      const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
+      return d.toISOString().slice(0, 10);
+    };
+
+    const cleanDocsMap = new Map<string, ElectronicDocument>();
+    const emittedXmlMap = new Map<string, string>();
+    const haciendaXmlMap = new Map<string, string>();
+    const boundaryDocs: ElectronicDocument[] = [];
+    const salesMap = new Map<string, Sale>();
+
+    const commitDocIntoBackup = (docItem: ElectronicDocument | null | undefined, requireSalesMapCheck: boolean) => {
+      if (!docItem) return;
+      const k = docItem.numericKey || docItem.id;
+      if (!k) return;
+
+      const linkedSale = docItem.saleId ? salesMap.get(docItem.saleId) : undefined;
+      const saleDate = linkedSale
+        ? (linkedSale.date || (linkedSale.timestamp ? getCostaRicaDate(linkedSale.timestamp) : undefined))
+        : docItem.saleDate;
+      const issueDateOnly = docItem.issueDate
+        ? docItem.issueDate.split('T')[0]
+        : (docItem.createdAt ? docItem.createdAt.split('T')[0] : '');
+      const effectiveDate = saleDate || issueDateOnly;
+
+      const inDirectRange =
+        Boolean(effectiveDate && effectiveDate >= dateFrom && effectiveDate <= dateTo) ||
+        Boolean(issueDateOnly && issueDateOnly >= dateFrom && issueDateOnly <= dateTo);
+
+      if (requireSalesMapCheck) {
+        const belongsToRange = Boolean(linkedSale) || inDirectRange;
+        if (!belongsToRange) return;
+      } else if (!inDirectRange) {
+        // Documento en días de borde (-1 a +10): diferir verificación hasta completar salesMap
+        const {
+          sendResponseRaw: _sr,
+          lastQueryRawResponse: _qr,
+          diagnosticLogs: _dl,
+          ...trimmedBoundary
+        } = docItem as any;
+        boundaryDocs.push(trimmedBoundary as ElectronicDocument);
+        return;
+      }
+
+      const nKey = docItem.numericKey || '';
+      const isOfficialKey = Boolean(nKey && /^\d{50}$/.test(nKey));
+
+      let xmlGen = docItem.xmlGenerated || linkedSale?.xmlEmitted;
+      let xmlResp = docItem.xmlResponseHacienda || linkedSale?.xmlHaciendaResponse;
+
+      if (isOfficialKey) {
+        if (!xmlGen && !emittedXmlMap.has(`${nKey}.xml`)) {
+          xmlGen = this.getXmlForDocument(nKey);
+        }
+        if (!xmlResp && !haciendaXmlMap.has(`${nKey}_MensajeHacienda.xml`)) {
+          xmlResp = this.getXmlResponseForDocument(nKey);
+        }
+        if (xmlGen) {
+          emittedXmlMap.set(`${nKey}.xml`, xmlGen);
+        }
+        if (xmlResp) {
+          haciendaXmlMap.set(`${nKey}_MensajeHacienda.xml`, xmlResp);
+        }
+      }
+
+      const {
+        xmlGenerated: _xg,
+        xmlResponseHacienda: _xr,
+        sendResponseRaw: _sr,
+        lastQueryRawResponse: _qr,
+        diagnosticLogs: _dl,
+        ...metaDoc
+      } = docItem as any;
+
+      const prev = cleanDocsMap.get(k);
+      const hasXmlGenerated = Boolean(
+        xmlGen ||
+        metaDoc.hasXmlGenerated ||
+        (isOfficialKey && emittedXmlMap.has(`${nKey}.xml`)) ||
+        prev?.hasXmlGenerated
+      );
+      const hasXmlResponse = Boolean(
+        xmlResp ||
+        metaDoc.hasXmlResponse ||
+        (isOfficialKey && haciendaXmlMap.has(`${nKey}_MensajeHacienda.xml`)) ||
+        prev?.hasXmlResponse
+      );
+
+      cleanDocsMap.set(k, {
+        ...(prev || {}),
+        ...metaDoc,
+        saleDate: saleDate || metaDoc.saleDate || prev?.saleDate,
+        orderNumber: linkedSale?.orderNumber || metaDoc.orderNumber || prev?.orderNumber,
+        hasXmlGenerated,
+        hasXmlResponse
+      });
+    };
+
+    const salesPromise = this.getHistoricalSales({
+      dateFrom,
+      dateTo,
+      throwOnError: !isRecentOnlyRange
+    });
+
+    const cloudDocsPromise = (async () => {
+      if (firestoreDb && !firestoreQuotaExceeded) {
+        try {
+          await this.fetchDateRangePartitioned<ElectronicDocument>({
+            collectionName: 'electronic_documents',
+            dateField: 'issueDate',
+            dateFrom: shiftIsoDate(dateFrom, -1),
+            dateTo: shiftIsoDate(dateTo, 10),
+            upperBoundSuffix: '\uf8ff',
+            initialBatchSize: 200,
+            maxParallelChunks: 8,
+            onBatch: batch => {
+              for (const { data } of batch) {
+                commitDocIntoBackup(data, false);
+              }
+            }
+          });
+        } catch (err: any) {
+          console.error('❌ Error consultando electronic_documents en lotes para respaldo ZIP:', err?.message || err);
+          if (!isRecentOnlyRange) {
+            throw new Error(`No se pudieron leer todos los comprobantes históricos desde Firestore: ${err?.message || err}`);
+          }
+        }
+      } else if (!isRecentOnlyRange && firestoreQuotaExceeded) {
+        throw new Error('Firebase Firestore alcanzó temporalmente su límite de operaciones. Intente generar el respaldo histórico en unos minutos.');
+      }
+    })();
+
+    const [rawSales] = await Promise.all([salesPromise, cloudDocsPromise]);
+
+    const filteredSales = (rawSales || [])
+      .filter(s => {
+        if (!s) return false;
+        const sDate = s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : '');
+        return Boolean(sDate && sDate >= dateFrom && sDate <= dateTo);
+      })
+      .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+    for (const s of filteredSales) {
+      if (s && s.id) salesMap.set(s.id, s);
+    }
+
+    // Enriquecer documentos ya aceptados con orderNumber y saleDate de salesMap
+    for (const [k, docMeta] of cleanDocsMap.entries()) {
+      const linkedSale = docMeta.saleId ? salesMap.get(docMeta.saleId) : undefined;
+      if (linkedSale) {
+        const sDate = linkedSale.date || (linkedSale.timestamp ? getCostaRicaDate(linkedSale.timestamp) : undefined);
+        cleanDocsMap.set(k, {
+          ...docMeta,
+          saleDate: sDate || docMeta.saleDate,
+          orderNumber: linkedSale.orderNumber || docMeta.orderNumber
+        });
+      }
+    }
+
+    // Evaluar documentos de días de borde (-1 a +10) ahora que salesMap está completo
+    for (const bDoc of boundaryDocs) {
+      commitDocIntoBackup(bDoc, true);
+    }
+    boundaryDocs.length = 0;
+
+    // Combinar con memoria local reciente (por si hoy/ayer hay cambios más recientes)
+    for (const d of this.getElectronicDocuments()) {
+      commitDocIntoBackup(d, true);
+    }
+
+    // Reconstruir cualquier comprobante enlazado a una venta del rango que no estuviera en electronic_documents
+    for (const sale of filteredSales) {
+      if (sale.numericKey50 && sale.consecutive20) {
+        if (!cleanDocsMap.has(sale.numericKey50)) {
+          const built = this.buildElectronicDocFromSale(sale);
+          if (built) commitDocIntoBackup(built, true);
+        } else if (/^\d{50}$/.test(sale.numericKey50)) {
+          if (sale.xmlEmitted && !emittedXmlMap.has(`${sale.numericKey50}.xml`)) {
+            emittedXmlMap.set(`${sale.numericKey50}.xml`, sale.xmlEmitted);
+          }
+          if (sale.xmlHaciendaResponse && !haciendaXmlMap.has(`${sale.numericKey50}_MensajeHacienda.xml`)) {
+            haciendaXmlMap.set(`${sale.numericKey50}_MensajeHacienda.xml`, sale.xmlHaciendaResponse);
+          }
+        }
+      }
+    }
+
+    const xmlFiles: Array<{ folder: 'xml_emitidos' | 'xml_hacienda'; filename: string; content: string }> = [];
+    for (const [filename, content] of emittedXmlMap.entries()) {
+      xmlFiles.push({ folder: 'xml_emitidos', filename, content });
+    }
+    for (const [filename, content] of haciendaXmlMap.entries()) {
+      xmlFiles.push({ folder: 'xml_hacienda', filename, content });
+    }
+
+    const cleanDocs = Array.from(cleanDocsMap.values()).sort((a, b) => {
+      const ta = new Date(a.issueDate || a.createdAt || 0).getTime();
+      const tb = new Date(b.issueDate || b.createdAt || 0).getTime();
+      return ta - tb;
+    });
+
+    const cleanSales = filteredSales.map(s => {
+      const { xmlEmitted: _xe, xmlHaciendaResponse: _xhr, ...restSale } = s as any;
+      return restSale as Sale;
+    });
+
+    return {
+      sales: cleanSales,
+      electronicDocuments: cleanDocs,
+      xmlFiles
+    };
   }
 
   /**
@@ -4429,8 +5487,8 @@ export class Database {
       } = doc;
       return {
         ...essentialDoc,
-        hasXmlGenerated: Boolean(xmlGenerated),
-        hasXmlResponse: Boolean(xmlResponseHacienda)
+        hasXmlGenerated: Boolean(xmlGenerated || (doc as any).hasXmlGenerated),
+        hasXmlResponse: Boolean(xmlResponseHacienda || (doc as any).hasXmlResponse)
       };
     });
 
@@ -4457,6 +5515,13 @@ export class Database {
     );
   }
 
+  public async getElectronicDocumentByIdAsync(id: string): Promise<ElectronicDocument | undefined> {
+    const localDoc = this.getElectronicDocumentById(id);
+    if (localDoc) return localDoc;
+    const cloudDoc = await this.fetchElectronicDocumentFromCloud(id);
+    return cloudDoc || undefined;
+  }
+
   public getXmlForDocument(numericKey: string): string | undefined {
     const docObj = this.getElectronicDocumentById(numericKey);
     if (docObj?.xmlGenerated) return docObj.xmlGenerated;
@@ -4470,6 +5535,13 @@ export class Database {
       // non-fatal
     }
     return undefined;
+  }
+
+  public async getXmlForDocumentAsync(numericKey: string): Promise<string | undefined> {
+    const localXml = this.getXmlForDocument(numericKey);
+    if (localXml) return localXml;
+    const cloudDoc = await this.fetchElectronicDocumentFromCloud(numericKey);
+    return cloudDoc?.xmlGenerated;
   }
 
   public getXmlResponseForDocument(numericKey: string): string | undefined {
@@ -4492,25 +5564,45 @@ export class Database {
     return undefined;
   }
 
+  public async getXmlResponseForDocumentAsync(numericKey: string): Promise<string | undefined> {
+    const localResp = this.getXmlResponseForDocument(numericKey);
+    if (localResp) return localResp;
+    const cloudDoc = await this.fetchElectronicDocumentFromCloud(numericKey);
+    return cloudDoc?.xmlResponseHacienda;
+  }
+
   public async fetchElectronicDocumentFromCloud(keyOrId: string): Promise<ElectronicDocument | null> {
-    if (!firestoreDb) return null;
+    if (!firestoreDb || firestoreQuotaExceeded) return null;
     try {
       const cleanKey = (keyOrId || '').trim();
       if (!cleanKey) return null;
-      let snap = await getDoc(doc(firestoreDb, 'electronic_documents', cleanKey));
+      const saleIdCandidate = cleanKey.startsWith('doc-')
+        ? cleanKey.slice(4)
+        : (cleanKey.startsWith('pending-') ? cleanKey.slice(8) : cleanKey);
+
+      let snap: any = await getDoc(doc(firestoreDb, 'electronic_documents', cleanKey));
       
       if (!snap.exists() && /^\d{20}$/.test(cleanKey)) {
         try {
           const qSnap = await getDocs(query(collection(firestoreDb, 'electronic_documents'), where('consecutive', '==', cleanKey), limit(1)));
           if (!qSnap.empty) {
-            snap = qSnap.docs[0] as any;
+            snap = qSnap.docs[0];
+          }
+        } catch {}
+      }
+
+      if (!snap.exists() && saleIdCandidate) {
+        try {
+          const qSnap = await getDocs(query(collection(firestoreDb, 'electronic_documents'), where('saleId', '==', saleIdCandidate), limit(1)));
+          if (!qSnap.empty) {
+            snap = qSnap.docs[0];
           }
         } catch {}
       }
 
       if (snap && snap.exists()) {
         const cloudDoc = snap.data() as ElectronicDocument;
-        if (cloudDoc.numericKey) {
+        if (cloudDoc.numericKey && !cloudDoc.numericKey.startsWith('PENDIENTE')) {
           if (cloudDoc.xmlGenerated) {
             try {
               const xmlPath = path.join(DATA_DIR, 'xmls', `${cloudDoc.numericKey}.xml`);
@@ -4525,6 +5617,29 @@ export class Database {
           }
         }
         return cloudDoc;
+      }
+
+      // Respaldo en colección 'sales' si el comprobante fue reconstruido desde la venta histórica
+      let saleSnap: any = null;
+      if (/^\d{50}$/.test(cleanKey)) {
+        try {
+          const qSale = await getDocs(query(collection(firestoreDb, 'sales'), where('numericKey50', '==', cleanKey), limit(1)));
+          if (!qSale.empty) saleSnap = qSale.docs[0];
+        } catch {}
+      } else if (/^\d{20}$/.test(cleanKey)) {
+        try {
+          const qSale = await getDocs(query(collection(firestoreDb, 'sales'), where('consecutive20', '==', cleanKey), limit(1)));
+          if (!qSale.empty) saleSnap = qSale.docs[0];
+        } catch {}
+      } else if (saleIdCandidate) {
+        try {
+          const directSale = await getDoc(doc(firestoreDb, 'sales', saleIdCandidate));
+          if (directSale.exists()) saleSnap = directSale;
+        } catch {}
+      }
+
+      if (saleSnap && saleSnap.exists()) {
+        return this.buildElectronicDocFromSale(saleSnap.data() as Sale);
       }
     } catch (e) {
       console.warn('⚠️ Error al recuperar comprobante desde Firestore:', e);
@@ -4588,6 +5703,7 @@ export class Database {
         associatedSale.xmlEmitted = resolvedXmlGenerated || associatedSale.xmlEmitted;
         associatedSale.xmlHaciendaResponse = resolvedXmlResponse || associatedSale.xmlHaciendaResponse;
         associatedSale.updatedAt = new Date().toISOString();
+        this.invalidateHistoricalSalesCache();
       }
 
       // AUTO-LIMPIEZA: Si se guardó un comprobante oficial emitido, purgar cualquier borrador temporal previo de esta venta
@@ -4602,14 +5718,16 @@ export class Database {
       }
     }
 
-    // Sincronizar documento individual a Firestore de forma amortiguada garantizando persistencia del XML firmado
+    // Sincronizar documento individual a Firestore incluyendo los XMLs completos para garantizar disponibilidad total ante reenvíos al cliente
     if (firestoreDb && !firestoreQuotaExceeded && mergedDoc.numericKey) {
       try {
         const docRef = doc(firestoreDb, 'electronic_documents', mergedDoc.numericKey);
         const cleanDoc = JSON.parse(JSON.stringify({
           ...mergedDoc,
-          ...(resolvedXmlGenerated ? { xmlGenerated: resolvedXmlGenerated } : {}),
-          ...(resolvedXmlResponse ? { xmlResponseHacienda: resolvedXmlResponse } : {})
+          xmlGenerated: resolvedXmlGenerated,
+          xmlResponseHacienda: resolvedXmlResponse,
+          hasXmlGenerated: Boolean(resolvedXmlGenerated),
+          hasXmlResponse: Boolean(resolvedXmlResponse)
         }));
         this.queueFirestoreWrite(async () => {
           await setDoc(docRef, cleanDoc, { merge: true });
@@ -4899,16 +6017,40 @@ export class Database {
     const updatedAuditTrail = [...newAuditEntries, ...currentAuditTrail].slice(0, 50);
 
     let finalKeyBase64 = previousConfig.cryptographicKeyBase64;
-    if (updates.cryptographicKeyBase64 && updates.cryptographicKeyBase64.length > 50 && updates.cryptographicKeyBase64 !== '[STORED_LOCALLY]') {
+    const uploadedNewKey = Boolean(
+      updates.cryptographicKeyBase64 &&
+      updates.cryptographicKeyBase64.length > 50 &&
+      updates.cryptographicKeyBase64 !== '[STORED_LOCALLY]'
+    );
+    if (uploadedNewKey) {
       finalKeyBase64 = updates.cryptographicKeyBase64;
-      this.saveLocalCryptoKey(finalKeyBase64);
+      this.saveLocalCryptoKey(finalKeyBase64!);
     } else if (!finalKeyBase64 || finalKeyBase64 === '[STORED_LOCALLY]') {
       finalKeyBase64 = this.loadLocalCryptoKey() || undefined;
     }
 
+    // Blindaje contra sobrescritura accidental de PIN, credenciales ATV o SMTP con valores vacíos en guardados parciales
+    const sanitizedUpdates: Partial<HaciendaDirectConfig> = { ...updates };
+    const isReplacingCryptoKey = uploadedNewKey && updates.cryptographicKeyBase64 !== previousConfig.cryptographicKeyBase64;
+    if (!isReplacingCryptoKey && (!sanitizedUpdates.cryptographicKeyPin || sanitizedUpdates.cryptographicKeyPin.trim() === '') && previousConfig.cryptographicKeyPin) {
+      sanitizedUpdates.cryptographicKeyPin = previousConfig.cryptographicKeyPin;
+    }
+    if ((!sanitizedUpdates.haciendaUsername || sanitizedUpdates.haciendaUsername.trim() === '') && previousConfig.haciendaUsername) {
+      sanitizedUpdates.haciendaUsername = previousConfig.haciendaUsername;
+    }
+    if ((!sanitizedUpdates.haciendaPassword || sanitizedUpdates.haciendaPassword.trim() === '') && previousConfig.haciendaPassword) {
+      sanitizedUpdates.haciendaPassword = previousConfig.haciendaPassword;
+    }
+    if ((!sanitizedUpdates.emailSmtpPassword || sanitizedUpdates.emailSmtpPassword.trim() === '') && previousConfig.emailSmtpPassword) {
+      sanitizedUpdates.emailSmtpPassword = previousConfig.emailSmtpPassword;
+    }
+    if ((!sanitizedUpdates.cryptographicKeyFileName || sanitizedUpdates.cryptographicKeyFileName.trim() === '') && previousConfig.cryptographicKeyFileName) {
+      sanitizedUpdates.cryptographicKeyFileName = previousConfig.cryptographicKeyFileName;
+    }
+
     const updatedConfig: HaciendaDirectConfig = {
       ...previousConfig,
-      ...updates,
+      ...sanitizedUpdates,
       cryptographicKeyBase64: finalKeyBase64,
       issuerAuditTrail: updatedAuditTrail
     };

@@ -28,9 +28,15 @@ export const EstadoDgtReportTab: React.FC<EstadoDgtReportTabProps> = ({ sales })
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [allHistoricalSales, setAllHistoricalSales] = useState<Sale[]>([]);
 
+  const [dateFrom, setDateFrom] = useState<string>(() => {
+    const today = getCostaRicaDate();
+    return today.slice(0, 8) + '01';
+  });
+  const [dateTo, setDateTo] = useState<string>(() => getCostaRicaDate());
+
   useEffect(() => {
     let active = true;
-    PosApiService.getSales({ all: true })
+    PosApiService.getSales({ dateFrom, dateTo })
       .then(res => {
         if (active && Array.isArray(res)) {
           setAllHistoricalSales(res);
@@ -38,7 +44,7 @@ export const EstadoDgtReportTab: React.FC<EstadoDgtReportTabProps> = ({ sales })
       })
       .catch(() => {});
     return () => { active = false; };
-  }, []);
+  }, [dateFrom, dateTo]);
 
   // Combinar ventas en memoria con el historial completo sin duplicados
   const combinedSales = useMemo(() => {
@@ -168,13 +174,36 @@ export const EstadoDgtReportTab: React.FC<EstadoDgtReportTabProps> = ({ sales })
           </p>
         </div>
 
-        <button
-          onClick={handleExportCsv}
-          className="flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-600 text-white rounded-xl font-bold text-xs transition-colors cursor-pointer shadow-xs"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Exportar a Excel (CSV)</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 bg-stone-100 px-3 py-1.5 rounded-xl border border-stone-300 text-xs font-bold text-stone-700">
+            <Calendar className="w-3.5 h-3.5 text-stone-500" />
+            <span>Desde:</span>
+            <input 
+              type="date"
+              value={dateFrom}
+              onChange={(e) => setDateFrom(e.target.value)}
+              className="bg-transparent font-black text-stone-800 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5 bg-stone-100 px-3 py-1.5 rounded-xl border border-stone-300 text-xs font-bold text-stone-700">
+            <span>Hasta:</span>
+            <input 
+              type="date"
+              value={dateTo}
+              onChange={(e) => setDateTo(e.target.value)}
+              className="bg-transparent font-black text-stone-800 focus:outline-none"
+            />
+          </div>
+
+          <button
+            onClick={handleExportCsv}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-600 text-white rounded-xl font-bold text-xs transition-colors cursor-pointer shadow-xs"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Exportar a Excel (CSV)</span>
+          </button>
+        </div>
       </div>
 
       {/* Metric Cards */}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   FileCheck, 
   Search, 
@@ -30,7 +30,8 @@ import {
   Check,
   Info,
   Printer,
-  Calendar
+  Calendar,
+  Archive
 } from 'lucide-react';
 import { ElectronicDocument, FiscalAuditLog, ElectronicDocumentType, HaciendaDocumentStatus, EmailDispatchLog, Sale } from '../types/pos';
 import { PosApiService } from '../services/api';
@@ -41,6 +42,7 @@ import { FiscalIssuerProfile } from './FiscalIssuerProfile';
 import { ThermalReceiptModal } from './ThermalReceiptModal';
 import { CreditNoteModal } from './CreditNoteModal';
 import { offlineStorage } from '../services/offlineStorageService';
+import { RangeZipBackupModal } from './RangeZipBackupModal';
 
 export const ElectronicDocumentsCenter: React.FC = () => {
   const [documents, setDocuments] = useState<ElectronicDocument[]>([]);
@@ -54,10 +56,15 @@ export const ElectronicDocumentsCenter: React.FC = () => {
     totalKeysGenerated: number;
   } | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadingDocDetails, setLoadingDocDetails] = useState<boolean>(false);
+  const [loadingXmlModal, setLoadingXmlModal] = useState<boolean>(false);
+  const loadRequestSeqRef = useRef<number>(0);
   const [activeSubTab, setActiveSubTab] = useState<'DOCUMENTS' | 'ISSUER_PROFILE' | 'CONSECUTIVES_AUDIT' | 'EMAIL_LOGS' | 'AUDIT_LOGS'>('DOCUMENTS');
   
   // Direct Hacienda Config Modal State
   const [isConfigModalOpen, setIsConfigModalOpen] = useState<boolean>(false);
+  const [isRangeZipModalOpen, setIsRangeZipModalOpen] = useState<boolean>(false);
   const [queryingKey, setQueryingKey] = useState<string | null>(null);
   const [reissuingKey, setReissuingKey] = useState<string | null>(null);
 
@@ -168,12 +175,22 @@ export const ElectronicDocumentsCenter: React.FC = () => {
     setCopiedKey(false);
     setIsDetailModalOpen(true);
 
-    // Si el documento en la lista no tiene los XMLs o logs completos, cargarlos en segundo plano
-    if (!doc.xmlGenerated || !doc.diagnosticLogs) {
-      const fullDoc = await PosApiService.getElectronicDocumentById(doc.numericKey || doc.id);
-      if (fullDoc) {
-        setDetailDoc(prev => (prev && (prev.id === fullDoc.id || prev.numericKey === fullDoc.numericKey) ? fullDoc : prev));
+    // Si el documento en la lista liviana no tiene los XMLs o logs completos, cargarlos bajo demanda desde el servidor/Firestore
+    const needsXmlGen = !doc.xmlGenerated;
+    const needsXmlResp = !doc.xmlResponseHacienda && Boolean(doc.hasXmlResponse || doc.status === 'ACEPTADO_HACIENDA' || doc.status === 'RECHAZADO_HACIENDA');
+    const needsDiagLogs = !doc.diagnosticLogs;
+    if (needsXmlGen || needsXmlResp || needsDiagLogs) {
+      setLoadingDocDetails(true);
+      try {
+        const fullDoc = await PosApiService.getElectronicDocumentById(doc.numericKey || doc.id);
+        if (fullDoc) {
+          setDetailDoc(prev => (prev && (prev.id === fullDoc.id || prev.numericKey === fullDoc.numericKey) ? { ...prev, ...fullDoc } : prev));
+        }
+      } finally {
+        setLoadingDocDetails(false);
       }
+    } else {
+      setLoadingDocDetails(false);
     }
   };
 
@@ -182,11 +199,18 @@ export const ElectronicDocumentsCenter: React.FC = () => {
     setXmlModalType(type);
     setShowXmlModal(true);
 
-    if (!doc.xmlGenerated || !doc.xmlResponseHacienda) {
-      const fullDoc = await PosApiService.getElectronicDocumentById(doc.numericKey || doc.id);
-      if (fullDoc) {
-        setSelectedDoc(prev => (prev && (prev.id === fullDoc.id || prev.numericKey === fullDoc.numericKey) ? fullDoc : prev));
+    if (!doc.xmlGenerated || (type === 'RESPONSE' && !doc.xmlResponseHacienda)) {
+      setLoadingXmlModal(true);
+      try {
+        const fullDoc = await PosApiService.getElectronicDocumentById(doc.numericKey || doc.id);
+        if (fullDoc) {
+          setSelectedDoc(prev => (prev && (prev.id === fullDoc.id || prev.numericKey === fullDoc.numericKey) ? { ...prev, ...fullDoc } : prev));
+        }
+      } finally {
+        setLoadingXmlModal(false);
       }
+    } else {
+      setLoadingXmlModal(false);
     }
   };
 
@@ -211,7 +235,9 @@ export const ElectronicDocumentsCenter: React.FC = () => {
   const [ncSuccessMessage, setNcSuccessMessage] = useState<string | null>(null);
 
   const loadData = async () => {
+    const requestSeq = ++loadRequestSeqRef.current;
     setLoading(true);
+    setLoadError(null);
     try {
       // Calculate date filters
       let fromDateStr: string | undefined = undefined;
@@ -249,6 +275,7 @@ export const ElectronicDocumentsCenter: React.FC = () => {
           dateFrom: fromDateStr,
           dateTo: toDateStr,
           dateMode,
+          all: dateFilter === 'ALL' ? true : undefined,
           paginated: true
         }),
         PosApiService.getFiscalAuditLogs(),
@@ -257,7 +284,14 @@ export const ElectronicDocumentsCenter: React.FC = () => {
         PosApiService.getFiscalPendingCount(fromDateStr)
       ]);
 
+      // Descartar respuesta obsoleta si el usuario cambió filtros mientras cargaba
+      if (requestSeq !== loadRequestSeqRef.current) return;
+
       setPendingCount(pCountRes || 0);
+
+      if (docsResult && !Array.isArray(docsResult) && docsResult.error) {
+        setLoadError(docsResult.error);
+      }
 
       if (docsResult && 'items' in (docsResult as any)) {
         const paginatedResult = docsResult as { items: ElectronicDocument[]; pagination: { total: number } };
@@ -271,10 +305,14 @@ export const ElectronicDocumentsCenter: React.FC = () => {
       setAuditLogs(logsData);
       setEmailLogs(emailLogsData);
       setConsecutivesAudit(consecData);
-    } catch (e) {
+    } catch (e: any) {
+      if (requestSeq !== loadRequestSeqRef.current) return;
       console.warn('Error loading electronic documents:', e);
+      setLoadError(e?.message || 'Error al consultar los comprobantes electrónicos en el servidor.');
     } finally {
-      setLoading(false);
+      if (requestSeq === loadRequestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -717,6 +755,16 @@ export const ElectronicDocumentsCenter: React.FC = () => {
           </button>
 
           <button
+            type="button"
+            onClick={() => setIsRangeZipModalOpen(true)}
+            className="px-3 py-1.5 bg-amber-700 hover:bg-amber-600 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+            title="Descargar respaldo ZIP mensual o por rango de fechas (ventas, comprobantes, Excel CSV y XMLs) a tu PC"
+          >
+            <Archive className="w-3.5 h-3.5 text-amber-200" />
+            <span>Respaldo ZIP</span>
+          </button>
+
+          <button
             onClick={loadData}
             disabled={loading}
             className="p-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl transition-colors"
@@ -863,7 +911,16 @@ export const ElectronicDocumentsCenter: React.FC = () => {
                 <div className="flex items-center gap-1.5">
                   <select
                     value={dateFilter}
-                    onChange={(e) => setDateFilter(e.target.value as any)}
+                    onChange={(e) => {
+                      const nextVal = e.target.value as any;
+                      if (nextVal === 'CUSTOM' && !customDateFrom && !customDateTo) {
+                        const todayStr = getCostaRicaDate();
+                        const weekAgoStr = getCostaRicaDate(Date.now() - 7 * 24 * 60 * 60 * 1000);
+                        setCustomDateFrom(weekAgoStr);
+                        setCustomDateTo(todayStr);
+                      }
+                      setDateFilter(nextVal);
+                    }}
                     className={`px-3 py-2 text-xs font-bold rounded-xl border focus:ring-2 focus:ring-amber-500 transition-all ${
                       dateFilter === 'TODAY'
                         ? 'bg-emerald-50 border-emerald-300 text-emerald-950 font-black shadow-xs'
@@ -924,6 +981,30 @@ export const ElectronicDocumentsCenter: React.FC = () => {
                 </select>
               </div>
             </div>
+
+            {loading && ['WEEK', 'MONTH', 'CUSTOM', 'ALL'].includes(dateFilter) && (
+              <div className="p-2.5 bg-sky-50 border border-sky-200 rounded-xl flex items-center gap-2 text-xs text-sky-900 font-bold">
+                <RefreshCw className="w-3.5 h-3.5 text-sky-600 animate-spin shrink-0" />
+                <span>Consultando historial de comprobantes electrónicos en Firestore...</span>
+              </div>
+            )}
+
+            {loadError && (
+              <div className="p-3 bg-rose-50 border border-rose-300 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2 text-rose-900 font-bold">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{loadError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={loadData}
+                  className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-black rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Reintentar</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Documents Table with Scrollbars */}
@@ -1180,7 +1261,7 @@ export const ElectronicDocumentsCenter: React.FC = () => {
                             </a>
 
                             {/* Direct Hacienda XML Response Download */}
-                            {doc.xmlResponseHacienda && (
+                            {(doc.xmlResponseHacienda || doc.hasXmlResponse) && (
                               <a
                                 href={PosApiService.getDownloadHaciendaXmlUrl(doc.numericKey)}
                                 target="_blank"
@@ -1772,9 +1853,16 @@ export const ElectronicDocumentsCenter: React.FC = () => {
 
             {/* XML Text Area Display */}
             <div className="flex-1 overflow-auto bg-stone-900 text-emerald-400 p-4 rounded-xl font-mono text-[11px] leading-relaxed shadow-inner">
-              <pre className="whitespace-pre-wrap">
-                {xmlModalType === 'EMITTED' ? selectedDoc.xmlGenerated : selectedDoc.xmlResponseHacienda}
-              </pre>
+              {loadingXmlModal ? (
+                <div className="flex items-center gap-2 text-amber-300 font-sans text-xs">
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                  <span>Cargando XML oficial desde Firestore...</span>
+                </div>
+              ) : (
+                <pre className="whitespace-pre-wrap">
+                  {(xmlModalType === 'EMITTED' ? selectedDoc.xmlGenerated : selectedDoc.xmlResponseHacienda) || 'XML no disponible para este comprobante.'}
+                </pre>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-2 border-t border-stone-100">
@@ -1988,7 +2076,7 @@ export const ElectronicDocumentsCenter: React.FC = () => {
                 <span>XML Firmado (v4.4)</span>
               </button>
 
-              {detailDoc.xmlResponseHacienda && (
+              {(detailDoc.xmlResponseHacienda || detailDoc.hasXmlResponse) && (
                 <button
                   type="button"
                   onClick={() => setDetailTab('XML_RESPONSE')}
@@ -2337,7 +2425,14 @@ export const ElectronicDocumentsCenter: React.FC = () => {
                     </button>
                   </div>
                   <div className="bg-stone-900 text-emerald-400 p-4 rounded-xl font-mono text-[11px] leading-relaxed shadow-inner overflow-x-auto max-h-96">
-                    <pre className="whitespace-pre-wrap">{detailDoc.xmlGenerated || 'XML no disponible'}</pre>
+                    {loadingDocDetails && !detailDoc.xmlGenerated ? (
+                      <div className="flex items-center gap-2 text-amber-300 font-sans text-xs">
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        <span>Cargando XML firmado desde Firestore...</span>
+                      </div>
+                    ) : (
+                      <pre className="whitespace-pre-wrap">{detailDoc.xmlGenerated || 'XML no disponible'}</pre>
+                    )}
                   </div>
                 </div>
               )}
@@ -2362,7 +2457,14 @@ export const ElectronicDocumentsCenter: React.FC = () => {
                     </button>
                   </div>
                   <div className="bg-stone-900 text-emerald-400 p-4 rounded-xl font-mono text-[11px] leading-relaxed shadow-inner overflow-x-auto max-h-96">
-                    <pre className="whitespace-pre-wrap">{detailDoc.xmlResponseHacienda || 'XML de respuesta de Hacienda no recibido todavía'}</pre>
+                    {loadingDocDetails && !detailDoc.xmlResponseHacienda ? (
+                      <div className="flex items-center gap-2 text-amber-300 font-sans text-xs">
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        <span>Cargando XML de respuesta desde Firestore...</span>
+                      </div>
+                    ) : (
+                      <pre className="whitespace-pre-wrap">{detailDoc.xmlResponseHacienda || 'XML de respuesta de Hacienda no recibido todavía'}</pre>
+                    )}
                   </div>
                 </div>
               )}
@@ -2492,6 +2594,11 @@ export const ElectronicDocumentsCenter: React.FC = () => {
         onSaved={() => {
           loadData();
         }}
+      />
+
+      <RangeZipBackupModal
+        isOpen={isRangeZipModalOpen}
+        onClose={() => setIsRangeZipModalOpen(false)}
       />
     </div>
   );

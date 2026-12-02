@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import JSZip from 'jszip';
 import { Sale, Product, Customer, Category, KitchenObservation } from '../types/pos';
 import { FISCAL_CONFIG } from './fiscalConfig';
 import { db } from './db';
@@ -149,16 +150,35 @@ function broadcastEvent(type: string, data: any) {
 // DATABASE & HEALTH APIS
 // ----------------------------------------------------
 
-// 1. Health check
+// 1. Health check (responde inmediatamente para Cloud Run sin bloquear el arranque)
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
+    ready: db.isCriticalReady(),
+    initialized: db.isInitialized(),
     restaurant: 'Pollo Frito Sabor Cervanteño',
     location: 'Cervantes de Alvarado, Cartago, Costa Rica',
     time: new Date().toISOString(),
     database: db.getStats(),
     fiscalEngine: 'Independent Costa Rica DGT v4.4 Engine Ready'
   });
+});
+
+// Garantizar que ninguna ruta operativa (/api/products, /api/fiscal/*, /api/cash-register, etc.)
+// responda con datos de fábrica o sin llave criptográfica mientras termina la carga crítica de Firestore
+app.use('/api', async (req, res, next) => {
+  if (
+    req.path === '/health' ||
+    req.path === '/events' ||
+    req.path === '/firebase-config' ||
+    req.path === '/db/stats'
+  ) {
+    return next();
+  }
+  if (!db.isCriticalReady()) {
+    await db.waitForCriticalReady(8000);
+  }
+  next();
 });
 
 // Database diagnostics & management
@@ -521,6 +541,7 @@ app.get('/api/fiscal/tax-rates', (req, res) => {
 
 app.get('/api/fiscal/company-info', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const consecutiveControls = await db.getConsecutiveControls();
     res.json({
       restaurantInfo: db.getRestaurantInfo(),
@@ -535,6 +556,7 @@ app.get('/api/fiscal/company-info', async (req, res) => {
 
 app.get('/api/fiscal/hacienda-config', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const consecutives = await db.getConsecutiveControls();
     res.json({
       config: db.getHaciendaDirectConfig(),
@@ -547,6 +569,7 @@ app.get('/api/fiscal/hacienda-config', async (req, res) => {
 
 app.post('/api/fiscal/hacienda-config', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const config = db.saveHaciendaDirectConfig(req.body);
     db.addFiscalAuditLog({
       userId: 'admin',
@@ -642,6 +665,7 @@ app.get('/api/fiscal/consecutives-audit', async (req, res) => {
 // Probar conexión y autenticación directa con el IDP de Hacienda (Keycloak)
 app.post('/api/fiscal/test-hacienda-connection', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const { username, password, environment, p12Base64, pin } = req.body;
     const config = db.getHaciendaDirectConfig();
 
@@ -725,6 +749,7 @@ app.get('/api/fiscal/download-cryptographic-key', (req, res) => {
 // Consulta de estado de un comprobante ante Hacienda
 app.get('/api/fiscal/query-document/:numericKey', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const result = await ElectronicInvoicingEngine.queryHaciendaStatus(req.params.numericKey);
     if (result.document) {
       broadcastEvent('ELECTRONIC_DOC_UPDATED', result.document);
@@ -738,6 +763,7 @@ app.get('/api/fiscal/query-document/:numericKey', async (req, res) => {
 // Reconciliación / Sondeo por lotes de comprobantes pendientes en Hacienda
 app.post('/api/fiscal/reconcile-pending', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const result = await ElectronicInvoicingEngine.reconcilePendingDocuments();
     broadcastEvent('ELECTRONIC_DOCS_RECONCILED', result);
     res.json({
@@ -1066,105 +1092,150 @@ app.post('/api/fiscal/test-factura-01', async (req, res) => {
   }
 });
 
-app.get('/api/fiscal/electronic-documents', (req, res) => {
-  const full = req.query.full === 'true';
-  const rawDocs = db.getElectronicDocuments();
-
-  // Mapear ventas para asociar fecha original de venta y número de comanda
-  const salesMap = new Map<string, any>();
-  (db.getSales() || []).forEach(s => {
-    if (s && s.id) salesMap.set(s.id, s);
-  });
-
-  const docs = rawDocs.map(d => {
-    const sale = d.saleId ? salesMap.get(d.saleId) : null;
-    const saleDate = sale ? (sale.date || (sale.timestamp ? getCostaRicaDate(sale.timestamp) : undefined)) : undefined;
-    const orderNumber = sale ? sale.orderNumber : undefined;
-    return {
-      ...d,
-      saleDate: saleDate || (d as any).saleDate,
-      orderNumber: orderNumber || (d as any).orderNumber
-    };
-  });
-
-  // Si se pide explícitamente full sin paginar
-  if (full && !req.query.page && !req.query.limit && !req.query.paginated) {
-    return res.json(docs);
-  }
-
-  // Soporte de paginación del servidor para escalar a 60,000+ comprobantes con 0 latencia
-  const isPaginated = req.query.paginated === 'true' || Boolean(req.query.page || req.query.limit);
-
-  if (isPaginated) {
-    const page = Math.max(1, parseInt(String(req.query.page || '1'), 10));
-    const limit = Math.max(1, Math.min(1000, parseInt(String(req.query.limit || '20'), 10)));
-    const search = String(req.query.search || '').trim().toLowerCase();
-    const docType = String(req.query.docType || 'ALL');
-    const status = String(req.query.status || 'ALL');
-    const sort = String(req.query.sort || 'DESC');
-    const dateFrom = String(req.query.dateFrom || '');
-    const dateTo = String(req.query.dateTo || '');
+app.get('/api/fiscal/electronic-documents', async (req, res) => {
+  try {
+    const full = req.query.full === 'true';
+    const all = req.query.all === 'true';
+    const dateFrom = req.query.dateFrom ? String(req.query.dateFrom).trim() : undefined;
+    const dateTo = req.query.dateTo ? String(req.query.dateTo).trim() : undefined;
     const dateMode = String(req.query.dateMode || 'saleDate');
+    const isPaginated = req.query.paginated === 'true' || Boolean(req.query.page || req.query.limit);
+    const yesterdayCrStr = getCostaRicaDate(Date.now() - 86400000);
 
-    let filtered = docs;
+    // Subparte 2B: Consultar bajo demanda en Firestore si se solicitan fechas anteriores a ayer o todo el histórico
+    const needsHistoricalLookup = all || (!dateFrom && !dateTo && isPaginated) || Boolean(dateFrom && dateFrom < yesterdayCrStr);
 
-    if (search) {
-      filtered = filtered.filter(d => {
-        const key = (d.numericKey || '').toLowerCase();
-        const consec = (d.consecutive || '').toLowerCase();
-        const clientName = (d.receiver?.name || '').toLowerCase();
-        const clientId = (d.receiver?.identificationNumber || '').toLowerCase();
-        const clientEmail = (d.receiver?.email || '').toLowerCase();
-        return key.includes(search) || consec.includes(search) || clientName.includes(search) || clientId.includes(search) || clientEmail.includes(search);
-      });
-    }
+    const rawDocs = needsHistoricalLookup
+      ? await db.getHistoricalElectronicDocuments({
+          dateFrom,
+          dateTo,
+          all: all || (!dateFrom && !dateTo),
+          dateMode
+        })
+      : db.getElectronicDocuments();
 
-    if (docType && docType !== 'ALL') {
-      filtered = filtered.filter(d => d.documentType === docType);
-    }
-
-    if (status && status !== 'ALL') {
-      filtered = filtered.filter(d => d.status === status);
-    }
-
-    if (dateFrom) {
-      filtered = filtered.filter(d => {
-        const targetDate = dateMode === 'saleDate'
-          ? (d.saleDate || (d.issueDate ? d.issueDate.split('T')[0] : (d.createdAt ? d.createdAt.split('T')[0] : '')))
-          : (d.issueDate ? d.issueDate.split('T')[0] : (d.createdAt ? d.createdAt.split('T')[0] : ''));
-        return targetDate >= dateFrom;
-      });
-    }
-
-    if (dateTo) {
-      filtered = filtered.filter(d => {
-        const targetDate = dateMode === 'saleDate'
-          ? (d.saleDate || (d.issueDate ? d.issueDate.split('T')[0] : (d.createdAt ? d.createdAt.split('T')[0] : '')))
-          : (d.issueDate ? d.issueDate.split('T')[0] : (d.createdAt ? d.createdAt.split('T')[0] : ''));
-        return targetDate <= dateTo;
-      });
-    }
-
-    // Ordenar
-    filtered = [...filtered].sort((a, b) => {
-      const timeA = new Date(a.issueDate || a.createdAt || 0).getTime();
-      const timeB = new Date(b.issueDate || b.createdAt || 0).getTime();
-      if (sort === 'ASC') {
-        if (timeA !== timeB) return timeA - timeB;
-        return (a.consecutive || '').localeCompare(b.consecutive || '');
-      } else {
-        if (timeB !== timeA) return timeB - timeA;
-        return (b.consecutive || '').localeCompare(a.consecutive || '');
-      }
+    // Mapear ventas en memoria para asociar fecha original de venta y número de comanda recientes
+    const salesMap = new Map<string, any>();
+    (db.getSales() || []).forEach(s => {
+      if (s && s.id) salesMap.set(s.id, s);
     });
 
-    const total = filtered.length;
-    const totalPages = Math.max(1, Math.ceil(total / limit));
-    const offset = (page - 1) * limit;
-    const pageItems = filtered.slice(offset, offset + limit);
+    const docs = rawDocs.map(d => {
+      const sale = d.saleId ? salesMap.get(d.saleId) : null;
+      const saleDate = sale ? (sale.date || (sale.timestamp ? getCostaRicaDate(sale.timestamp) : undefined)) : undefined;
+      const orderNumber = sale ? sale.orderNumber : undefined;
+      return {
+        ...d,
+        saleDate: saleDate || (d as any).saleDate,
+        orderNumber: orderNumber || (d as any).orderNumber
+      };
+    });
 
-    // Mapear a formato liviano para transferir solo unos pocos kilobytes
-    const items = pageItems.map(doc => {
+    // Si se pide explícitamente full sin paginar
+    if (full && !req.query.page && !req.query.limit && !req.query.paginated) {
+      return res.json(docs);
+    }
+
+    if (isPaginated) {
+      const page = Math.max(1, parseInt(String(req.query.page || '1'), 10));
+      const limit = Math.max(1, Math.min(1000, parseInt(String(req.query.limit || '20'), 10)));
+      const search = String(req.query.search || '').trim().toLowerCase();
+      const docType = String(req.query.docType || 'ALL');
+      const status = String(req.query.status || 'ALL');
+      const sort = String(req.query.sort || 'DESC');
+      const filterFrom = dateFrom || '';
+      const filterTo = dateTo || '';
+
+      let filtered = docs;
+
+      if (search) {
+        filtered = filtered.filter(d => {
+          const key = (d.numericKey || '').toLowerCase();
+          const consec = (d.consecutive || '').toLowerCase();
+          const clientName = (d.receiver?.name || '').toLowerCase();
+          const clientId = (d.receiver?.identificationNumber || '').toLowerCase();
+          const clientEmail = (d.receiver?.email || '').toLowerCase();
+          const orderStr = (d as any).orderNumber ? String((d as any).orderNumber) : '';
+          return key.includes(search) || consec.includes(search) || clientName.includes(search) || clientId.includes(search) || clientEmail.includes(search) || (orderStr && orderStr.includes(search));
+        });
+      }
+
+      if (docType && docType !== 'ALL') {
+        filtered = filtered.filter(d => d.documentType === docType);
+      }
+
+      if (status && status !== 'ALL') {
+        filtered = filtered.filter(d => d.status === status);
+      }
+
+      if (filterFrom) {
+        filtered = filtered.filter(d => {
+          const targetDate = dateMode === 'saleDate'
+            ? (d.saleDate || (d.issueDate ? d.issueDate.split('T')[0] : (d.createdAt ? d.createdAt.split('T')[0] : '')))
+            : (d.issueDate ? d.issueDate.split('T')[0] : (d.createdAt ? d.createdAt.split('T')[0] : ''));
+          return targetDate >= filterFrom;
+        });
+      }
+
+      if (filterTo) {
+        filtered = filtered.filter(d => {
+          const targetDate = dateMode === 'saleDate'
+            ? (d.saleDate || (d.issueDate ? d.issueDate.split('T')[0] : (d.createdAt ? d.createdAt.split('T')[0] : '')))
+            : (d.issueDate ? d.issueDate.split('T')[0] : (d.createdAt ? d.createdAt.split('T')[0] : ''));
+          return targetDate <= filterTo;
+        });
+      }
+
+      // Ordenar
+      filtered = [...filtered].sort((a, b) => {
+        const timeA = new Date(a.issueDate || a.createdAt || 0).getTime();
+        const timeB = new Date(b.issueDate || b.createdAt || 0).getTime();
+        if (sort === 'ASC') {
+          if (timeA !== timeB) return timeA - timeB;
+          return (a.consecutive || '').localeCompare(b.consecutive || '');
+        } else {
+          if (timeB !== timeA) return timeB - timeA;
+          return (b.consecutive || '').localeCompare(a.consecutive || '');
+        }
+      });
+
+      const total = filtered.length;
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const offset = (page - 1) * limit;
+      const pageItems = filtered.slice(offset, offset + limit);
+
+      // Mapear a formato liviano preservando indicadores de existencia de XML
+      const items = pageItems.map(doc => {
+        const {
+          xmlGenerated,
+          xmlResponseHacienda,
+          diagnosticLogs,
+          lastQueryRawResponse,
+          sendResponseRaw,
+          ...essentialDoc
+        } = doc as any;
+        return {
+          ...essentialDoc,
+          hasXmlGenerated: Boolean(xmlGenerated || essentialDoc.hasXmlGenerated),
+          hasXmlResponse: Boolean(xmlResponseHacienda || essentialDoc.hasXmlResponse)
+        };
+      });
+
+      return res.json({
+        items,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages,
+          hasPrev: page > 1,
+          hasNext: page < totalPages
+        }
+      });
+    }
+
+    // Modo compatibilidad previa (sin parámetros de paginación)
+    const lightweightDocs = docs.map(doc => {
       const {
         xmlGenerated,
         xmlResponseHacienda,
@@ -1172,50 +1243,23 @@ app.get('/api/fiscal/electronic-documents', (req, res) => {
         lastQueryRawResponse,
         sendResponseRaw,
         ...essentialDoc
-      } = doc;
+      } = doc as any;
       return {
         ...essentialDoc,
-        hasXmlGenerated: Boolean(xmlGenerated),
-        hasXmlResponse: Boolean(xmlResponseHacienda)
+        hasXmlGenerated: Boolean(xmlGenerated || essentialDoc.hasXmlGenerated),
+        hasXmlResponse: Boolean(xmlResponseHacienda || essentialDoc.hasXmlResponse)
       };
     });
-
-    return res.json({
-      items,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages,
-        hasPrev: page > 1,
-        hasNext: page < totalPages
-      }
-    });
+    res.json(lightweightDocs);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Error consultando comprobantes electrónicos' });
   }
-
-  // Modo compatibilidad previa (sin parámetros de paginación)
-  const lightweightDocs = docs.map(doc => {
-    const {
-      xmlGenerated,
-      xmlResponseHacienda,
-      diagnosticLogs,
-      lastQueryRawResponse,
-      sendResponseRaw,
-      ...essentialDoc
-    } = doc;
-    return {
-      ...essentialDoc,
-      hasXmlGenerated: Boolean(xmlGenerated),
-      hasXmlResponse: Boolean(xmlResponseHacienda)
-    };
-  });
-  res.json(lightweightDocs);
 });
 
 app.get('/api/fiscal/electronic-documents/:id', async (req, res) => {
   let doc = db.getElectronicDocumentById(req.params.id);
-  let xmlGen = doc ? (db.getXmlForDocument(doc.numericKey) || doc.xmlGenerated) : undefined;
-  let xmlResp = doc ? (db.getXmlResponseForDocument(doc.numericKey) || doc.xmlResponseHacienda) : undefined;
+  let xmlGen = doc ? (await db.getXmlForDocumentAsync(doc.numericKey) || doc.xmlGenerated) : undefined;
+  let xmlResp = doc ? (await db.getXmlResponseForDocumentAsync(doc.numericKey) || doc.xmlResponseHacienda) : undefined;
 
   const keyToLookup = doc?.numericKey || req.params.id;
   if ((!doc || !xmlGen || !xmlResp) && keyToLookup) {
@@ -1264,6 +1308,10 @@ const runAutonomousFiscalWorker = async (): Promise<void> => {
   if (isAutoFiscalRunning) return;
   isAutoFiscalRunning = true;
   try {
+    // Esperar a que la carga inicial de Firestore (llave criptográfica, config y documentos) esté lista
+    if (!db.isInitialized()) {
+      await db.waitUntilInitialized(20000);
+    }
     const config = db.getHaciendaDirectConfig();
     if (!config.enabled || !config.autoSendToHacienda) return;
 
@@ -1382,6 +1430,7 @@ const runAutonomousFiscalWorker = async (): Promise<void> => {
 // Emisión Directa Oficial Costa Rica (Hacienda v4.4)
 app.post('/api/fiscal/emit-document', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const { sale, documentType, receiverCustomer, branch, terminal, isContingency, contingencyReason, isOffline, forceSituation, useRestaurantServiceLine } = req.body;
     
     if (!sale) {
@@ -1495,6 +1544,7 @@ app.get('/api/fiscal/pending-count', async (req, res) => {
 // Emisión en lote de comprobantes pendientes hacia Hacienda (A partir de 2026-10-23: Tiquetes 04 2 días, Facturas 01 1 semana)
 app.post('/api/fiscal/emit-pending-batch', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const targetDate = req.body?.date || req.query?.date;
     const cutoffStr = '2026-10-11';
     const clientSales: any[] = Array.isArray(req.body?.sales) ? req.body.sales : [];
@@ -1629,6 +1679,7 @@ app.post('/api/fiscal/emit-pending-batch', async (req, res) => {
 // Emisión de Nota de Crédito Electrónica (03)
 app.post('/api/fiscal/emit-credit-note', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const { 
       originalDocumentKey, 
       reason, 
@@ -1735,6 +1786,7 @@ app.get('/api/fiscal/sync-summary', async (req, res) => {
 // Endpoint para ejecutar sincronización y emisión forzada (A partir de 2026-10-23: Tiquetes 04 2 días, Facturas 01 1 semana)
 app.post('/api/fiscal/execute-full-sync', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const FISCAL_RULES_START_DATE = '2026-10-23';
     const rawYesterdayStr = getCostaRicaDate(Date.now() - 24 * 60 * 60 * 1000);
     const rawOneWeekAgoStr = getCostaRicaDate(Date.now() - 7 * 24 * 60 * 60 * 1000);
@@ -1849,6 +1901,7 @@ app.get('/api/fiscal/consecutive-status', async (req, res) => {
 
 app.post('/api/fiscal/reissue-document', async (req, res) => {
   try {
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
     const { numericKey, reason, receiver } = req.body;
     if (!numericKey) {
       return res.status(400).json({ success: false, message: 'La clave o número de documento a reemitir es obligatoria.' });
@@ -1934,13 +1987,18 @@ app.post('/api/fiscal/send-email', async (req, res) => {
       return res.status(400).json({ success: false, message: 'La clave del documento es obligatoria.' });
     }
 
-    const doc = db.getElectronicDocumentById(numericKey);
+    const doc = await db.getElectronicDocumentByIdAsync(numericKey);
     if (!doc) {
       return res.status(404).json({ success: false, message: `No se encontró el documento con clave ${numericKey}` });
     }
 
-    const sale = doc.saleId ? db.getSaleById(doc.saleId) : undefined;
-    const result = await FiscalEmailService.sendInvoiceEmail(doc, sale, recipientEmail);
+    const hydratedDoc = {
+      ...doc,
+      xmlGenerated: doc.xmlGenerated || await db.getXmlForDocumentAsync(doc.numericKey),
+      xmlResponseHacienda: doc.xmlResponseHacienda || await db.getXmlResponseForDocumentAsync(doc.numericKey)
+    };
+    const sale = hydratedDoc.saleId ? await db.getSaleByIdAsync(hydratedDoc.saleId) : undefined;
+    const result = await FiscalEmailService.sendInvoiceEmail(hydratedDoc, sale, recipientEmail);
 
     res.json(result);
   } catch (err: any) {
@@ -1960,18 +2018,17 @@ app.post('/api/fiscal/test-email-connection', async (req, res) => {
 // Descargar Representación Gráfica PDF Oficial
 app.get('/api/fiscal/download-pdf/:numericKey', async (req, res) => {
   try {
-    const doc = db.getElectronicDocumentById(req.params.numericKey);
+    const doc = await db.getElectronicDocumentByIdAsync(req.params.numericKey);
     if (!doc) {
       return res.status(404).send('Documento electrónico no encontrado.');
     }
 
-    const sale = doc.saleId ? db.getSaleById(doc.saleId) : undefined;
+    const sale = doc.saleId ? await db.getSaleByIdAsync(doc.saleId) : undefined;
     const config = db.getHaciendaDirectConfig();
     const restInfo = db.getRestaurantInfo();
     const logoBase64 = config?.emisorLogoBase64 || restInfo?.logoBase64;
     const pdfBuffer = await PdfInvoiceGenerator.generateInvoicePdf(doc, sale, logoBase64);
 
-    const docTypeName = doc.documentType === '01' ? 'Factura' : (doc.documentType === '04' ? 'Tiquete' : 'Nota_Credito');
     const fileNames = getElectronicDocumentFileNames(doc.numericKey);
     const fileName = fileNames.pdf;
 
@@ -1984,14 +2041,14 @@ app.get('/api/fiscal/download-pdf/:numericKey', async (req, res) => {
 });
 
 // Descargar XML del Comprobante Firmado
-app.get('/api/fiscal/download-xml/:numericKey', (req, res) => {
+app.get('/api/fiscal/download-xml/:numericKey', async (req, res) => {
   try {
-    const doc = db.getElectronicDocumentById(req.params.numericKey);
+    const doc = await db.getElectronicDocumentByIdAsync(req.params.numericKey);
     if (!doc) {
       return res.status(404).send('Documento electrónico no encontrado.');
     }
 
-    const xmlContent = db.getXmlForDocument(doc.numericKey) || doc.xmlGenerated || '<FacturaElectronica></FacturaElectronica>';
+    const xmlContent = (await db.getXmlForDocumentAsync(doc.numericKey)) || doc.xmlGenerated || '<FacturaElectronica></FacturaElectronica>';
     const fileNames = getElectronicDocumentFileNames(doc.numericKey);
     const fileName = fileNames.xml;
 
@@ -2004,14 +2061,14 @@ app.get('/api/fiscal/download-xml/:numericKey', (req, res) => {
 });
 
 // Descargar XML de Respuesta de Hacienda (MensajeHacienda)
-app.get('/api/fiscal/download-hacienda-xml/:numericKey', (req, res) => {
+app.get('/api/fiscal/download-hacienda-xml/:numericKey', async (req, res) => {
   try {
-    const doc = db.getElectronicDocumentById(req.params.numericKey);
+    const doc = await db.getElectronicDocumentByIdAsync(req.params.numericKey);
     if (!doc) {
       return res.status(404).send('Documento electrónico no encontrado.');
     }
 
-    const xmlResponse = db.getXmlResponseForDocument(doc.numericKey) || doc.xmlResponseHacienda;
+    const xmlResponse = (await db.getXmlResponseForDocumentAsync(doc.numericKey)) || doc.xmlResponseHacienda;
     if (!xmlResponse) {
       return res.status(404).send('La respuesta en XML de Hacienda aún no está disponible para este comprobante. Consulte el estado ante Hacienda primero.');
     }
@@ -2030,17 +2087,13 @@ app.get('/api/fiscal/download-hacienda-xml/:numericKey', (req, res) => {
 // ----------------------------------------------------
 // POS SALES MANAGEMENT
 // ----------------------------------------------------
-app.get('/api/sales', (req, res) => {
+app.get('/api/sales', async (req, res) => {
   const all = req.query.all === 'true';
   const limitParam = req.query.limit ? parseInt(req.query.limit as string, 10) : 0;
   const sinceParam = req.query.since ? Number(req.query.since) : 0;
   const dateFrom = (req.query.dateFrom as string) || undefined;
   const dateTo = (req.query.dateTo as string) || undefined;
   const allSales = db.getSales();
-
-  if (all) {
-    return res.json(allSales);
-  }
 
   // Sincronización incremental ligera: devolver únicamente ventas creadas o actualizadas desde `since`
   if (sinceParam > 0) {
@@ -2052,16 +2105,41 @@ app.get('/api/sales', (req, res) => {
     return res.json(limitParam > 0 ? delta.slice(0, limitParam) : delta);
   }
 
-  // Consulta histórica por rango de fechas para Reportes, Libro IVA, Cierres y Auditoría DGT
-  if (dateFrom || dateTo) {
-    const ranged = allSales.filter(s => {
-      const sDate = s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : '');
-      if (!sDate) return false;
-      if (dateFrom && sDate < dateFrom) return false;
-      if (dateTo && sDate > dateTo) return false;
-      return true;
-    });
-    return res.json(limitParam > 0 ? ranged.slice(0, limitParam) : ranged);
+  // Consulta histórica bajo demanda en Firestore (Subparte 2A) para rangos pasados o historial completo
+  if (all || dateFrom || dateTo) {
+    const yesterdayCrStr = getCostaRicaDate(Date.now() - 86400000);
+    if (!all && dateFrom && dateFrom >= yesterdayCrStr) {
+      const ranged = allSales.filter(s => {
+        const sDate = s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : '');
+        if (!sDate) return false;
+        if (dateFrom && sDate < dateFrom) return false;
+        if (dateTo && sDate > dateTo) return false;
+        return true;
+      });
+      return res.json(limitParam > 0 ? ranged.slice(0, limitParam) : ranged);
+    }
+
+    try {
+      const historicalSales = await db.getHistoricalSales({
+        dateFrom,
+        dateTo,
+        all,
+        limitCount: limitParam > 0 ? limitParam : undefined
+      });
+      return res.json(historicalSales);
+    } catch (err: any) {
+      console.warn('⚠️ Error consultando /api/sales histórico en Firestore, usando memoria local:', err?.message || err);
+      const fallback = (dateFrom || dateTo)
+        ? allSales.filter(s => {
+            const sDate = s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : '');
+            if (!sDate) return false;
+            if (dateFrom && sDate < dateFrom) return false;
+            if (dateTo && sDate > dateTo) return false;
+            return true;
+          })
+        : allSales;
+      return res.json(limitParam > 0 ? fallback.slice(0, limitParam) : fallback);
+    }
   }
 
   if (limitParam > 0) {
@@ -2431,6 +2509,192 @@ app.get('/api/backup/user-data/package', (req, res) => {
   }
 });
 
+// Respaldo Histórico por Mes o Rango de Fechas en formato ZIP (Parte 3)
+app.get('/api/backup/range-zip', async (req, res) => {
+  try {
+    req.setTimeout(10 * 60 * 1000);
+    res.setTimeout(10 * 60 * 1000);
+    if (!db.isCriticalReady()) await db.waitForCriticalReady(8000);
+
+    const monthParam = req.query.month ? String(req.query.month).trim() : '';
+    let dateFrom = req.query.dateFrom ? String(req.query.dateFrom).trim() : '';
+    let dateTo = req.query.dateTo ? String(req.query.dateTo).trim() : '';
+    let periodLabel = '';
+
+    if (monthParam) {
+      const mMatch = monthParam.match(/^(\d{4})-(\d{2})$/);
+      if (!mMatch) {
+        return res.status(400).json({ success: false, error: 'Formato de mes inválido. Use YYYY-MM.' });
+      }
+      const year = parseInt(mMatch[1], 10);
+      const month = parseInt(mMatch[2], 10);
+      if (month < 1 || month > 12) {
+        return res.status(400).json({ success: false, error: 'Mes fuera de rango (01-12).' });
+      }
+      const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      dateFrom = `${mMatch[1]}-${mMatch[2]}-01`;
+      dateTo = `${mMatch[1]}-${mMatch[2]}-${String(lastDay).padStart(2, '0')}`;
+      periodLabel = `${mMatch[1]}-${mMatch[2]}`;
+    } else {
+      const isoDateRegex = /^\d{4}-\d{2}-\d{2}$/;
+      if (!isoDateRegex.test(dateFrom) || !isoDateRegex.test(dateTo)) {
+        return res.status(400).json({ success: false, error: 'Debe indicar un mes (YYYY-MM) o un rango válido dateFrom y dateTo (YYYY-MM-DD).' });
+      }
+      if (dateFrom > dateTo) {
+        return res.status(400).json({ success: false, error: 'La fecha de inicio no puede ser mayor que la fecha final.' });
+      }
+      periodLabel = dateFrom === dateTo ? dateFrom : `${dateFrom}_a_${dateTo}`;
+    }
+
+    const backupData = await db.getHistoricalBackupData({ dateFrom, dateTo });
+    const restaurantInfo = db.getRestaurantInfo();
+
+    const escapeCsv = (val: any): string => {
+      if (val === null || val === undefined) return '""';
+      return `"${String(val).replace(/"/g, '""')}"`;
+    };
+
+    // CSV de Ventas del período
+    const salesHeaders = [
+      'Fecha',
+      'Hora',
+      'Orden',
+      'Cliente',
+      'Identificacion',
+      'TipoDoc',
+      'Consecutivo',
+      'Clave50',
+      'EstadoHacienda',
+      'Subtotal',
+      'Descuento',
+      'IVA',
+      'Total',
+      'MetodosPago'
+    ];
+    const salesRows = backupData.sales.map(s => [
+      s.date || (s.timestamp ? getCostaRicaDate(s.timestamp) : ''),
+      s.time || '',
+      s.orderNumber ?? '',
+      s.customerName || 'Cliente General',
+      s.customerIdentification || '',
+      s.electronicDocumentType || '',
+      s.consecutive20 || s.invoiceNumber || '',
+      s.numericKey50 || '',
+      s.haciendaStatus || s.invoiceStatus || '',
+      (s.subtotal || 0).toFixed(2),
+      (s.discount || 0).toFixed(2),
+      (s.taxTotal || 0).toFixed(2),
+      (s.total || 0).toFixed(2),
+      (s.payments || []).map((p: any) => `${p.method}:${p.amount}`).join(' | ')
+    ]);
+    const salesCsv = '\uFEFF' + [salesHeaders.map(escapeCsv).join(','), ...salesRows.map(r => r.map(escapeCsv).join(','))].join('\n');
+
+    // CSV de Comprobantes Electrónicos del período
+    const docsHeaders = [
+      'FechaVenta',
+      'FechaEmisionDGT',
+      'TipoDoc',
+      'Consecutivo20',
+      'ClaveNumerica50',
+      'Receptor',
+      'CedulaReceptor',
+      'CorreoReceptor',
+      'Subtotal',
+      'IVA',
+      'Total',
+      'EstadoDGT',
+      'TieneXMLFirmado',
+      'TieneRespuestaHacienda'
+    ];
+    const docsRows = backupData.electronicDocuments.map(d => [
+      d.saleDate || '',
+      d.issueDate || '',
+      d.documentType || '',
+      d.consecutive || '',
+      d.numericKey || '',
+      d.receiver?.name || 'Consumidor Final',
+      d.receiver?.identificationNumber || '',
+      d.receiver?.email || '',
+      (d.subtotal || 0).toFixed(2),
+      (d.taxTotal || 0).toFixed(2),
+      (d.total || 0).toFixed(2),
+      d.status || '',
+      d.hasXmlGenerated ? 'SI' : 'NO',
+      d.hasXmlResponse ? 'SI' : 'NO'
+    ]);
+    const docsCsv = '\uFEFF' + [docsHeaders.map(escapeCsv).join(','), ...docsRows.map(r => r.map(escapeCsv).join(','))].join('\n');
+
+    const totalSalesAmount = backupData.sales.reduce((sum, s) => sum + (Number(s.total) || 0), 0);
+    const totalTaxAmount = backupData.sales.reduce((sum, s) => sum + (Number(s.taxTotal) || 0), 0);
+
+    const summary = {
+      system: 'Pollo Frito Sabor Cervanteño POS & Facturación Electrónica DGT v4.4',
+      backupType: 'HISTORICAL_RANGE_ZIP',
+      generatedAt: new Date().toISOString(),
+      businessName: restaurantInfo?.name || 'Pollo Frito Sabor Cervanteño',
+      taxId: restaurantInfo?.taxId || '',
+      period: {
+        dateFrom,
+        dateTo,
+        label: periodLabel
+      },
+      counts: {
+        salesCount: backupData.sales.length,
+        electronicDocumentsCount: backupData.electronicDocuments.length,
+        xmlEmittedFilesCount: backupData.xmlFiles.filter(f => f.folder === 'xml_emitidos').length,
+        xmlHaciendaResponseFilesCount: backupData.xmlFiles.filter(f => f.folder === 'xml_hacienda').length
+      },
+      totals: {
+        salesTotalCRC: Number(totalSalesAmount.toFixed(2)),
+        taxTotalCRC: Number(totalTaxAmount.toFixed(2))
+      }
+    };
+
+    const zip = new JSZip();
+    zip.file('resumen_respaldo.json', JSON.stringify(summary, null, 2));
+    zip.file(`ventas_${periodLabel}.json`, JSON.stringify(backupData.sales, null, 2));
+    zip.file(`ventas_${periodLabel}.csv`, salesCsv);
+    zip.file(`comprobantes_${periodLabel}.json`, JSON.stringify(backupData.electronicDocuments, null, 2));
+    zip.file(`comprobantes_${periodLabel}.csv`, docsCsv);
+    zip.file(
+      'catalogo_referencia.json',
+      JSON.stringify(
+        {
+          categories: db.getCategories(),
+          products: db.getProducts()
+        },
+        null,
+        2
+      )
+    );
+
+    const emittedFolder = zip.folder('xml_emitidos');
+    const haciendaFolder = zip.folder('xml_hacienda');
+    for (const xmlFile of backupData.xmlFiles) {
+      if (xmlFile.folder === 'xml_emitidos' && emittedFolder) {
+        emittedFolder.file(xmlFile.filename, xmlFile.content);
+      } else if (xmlFile.folder === 'xml_hacienda' && haciendaFolder) {
+        haciendaFolder.file(xmlFile.filename, xmlFile.content);
+      }
+    }
+
+    const zipBuffer = await zip.generateAsync({
+      type: 'nodebuffer',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 3 }
+    });
+
+    const downloadFilename = `respaldo_sabor_cervanteno_${periodLabel}.zip`;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
+    res.setHeader('Content-Length', zipBuffer.length);
+    return res.send(zipBuffer);
+  } catch (err: any) {
+    console.error('❌ Error generando respaldo ZIP histórico:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Error al generar el archivo ZIP de respaldo.' });
+  }
+});
+
 // ----------------------------------------------------
 // RESPALDO ESPECÍFICO DEL MENÚ (CATEGORÍAS Y PRODUCTOS)
 // ----------------------------------------------------
@@ -2698,11 +2962,17 @@ async function startServer() {
       db.initialize()
         .then(() => {
           console.log('✅ Sincronización inicial con Firebase Firestore completada.');
+          broadcastEvent('CATALOG_UPDATED', {
+            products: db.getProducts(),
+            categories: db.getCategories(),
+            version: db.getCatalogVersion()
+          });
+          broadcastEvent('CASH_REGISTER_UPDATED', db.getCurrentCashRegister());
         })
         .catch((err: any) => {
           console.warn('⚠️ Error no bloqueante al inicializar Firebase Firestore:', err?.message || err);
         });
-    }, 200);
+    }, 50);
     if (initTimer.unref) initTimer.unref();
   });
 
@@ -2710,20 +2980,21 @@ async function startServer() {
     console.warn('⚠️ [HTTP Server] Aviso de socket/puerto:', err?.message || err);
   });
 
-  // Iniciar el worker autónomo a los 10 segundos de arrancar y ejecutar cada 45 segundos
+  // Iniciar el worker autónomo a los 15 segundos de arrancar y ejecutar cada 5 minutos (300 segundos)
   // (Nota: cada nueva venta en el POS dispara triggerAutonomousFiscalWorker de forma reactiva en 500ms)
   const startDelayedTimer = setTimeout(() => {
     runAutonomousFiscalWorker();
     const contingencyTimer = setInterval(() => {
       runAutonomousFiscalWorker();
-    }, 45000); // 45 segundos para liberar CPU y garantizar respuesta instantánea al POS
+    }, 300000); // 5 minutos en lugar de 45s para reducir lecturas masivas en Firestore
     if (contingencyTimer.unref) contingencyTimer.unref();
-  }, 10000);
+  }, 15000);
   if (startDelayedTimer.unref) startDelayedTimer.unref();
 
     // Sincronización periódica inteligente del catálogo con la Nube (La nube manda en discrepancias)
     const cloudSyncTimer = setInterval(async () => {
       try {
+        if (!db.isInitialized()) return;
         const syncResult = await db.syncCatalogWithCloud();
         if (syncResult && syncResult.changed) {
           console.log(`☁️ [Cloud Catalog Sync] Menú actualizado desde Firestore. Notificando dispositivos vía SSE...`);
@@ -2736,7 +3007,7 @@ async function startServer() {
       } catch (e) {
         // Silencioso ante desconexión de red transitoria
       }
-    }, 120000);
+    }, 600000); // 10 minutos en lugar de 2 minutos para reducir lecturas en Firestore
     if (cloudSyncTimer.unref) cloudSyncTimer.unref();
 
   // Manejo de señales de apagado limpio y seguro para Cloud Run (vaciando cola a disco y cerrando clientes SSE)

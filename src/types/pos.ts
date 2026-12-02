@@ -230,6 +230,8 @@ export interface ElectronicDocument {
   // Almacenamiento XML oficial
   xmlGenerated?: string;
   xmlResponseHacienda?: string;
+  hasXmlGenerated?: boolean;
+  hasXmlResponse?: boolean;
   digitalSignatureStatus?: string;
   haciendaResponseCode?: string;
   haciendaResponseDate?: string;

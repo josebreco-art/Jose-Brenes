@@ -90,7 +90,17 @@ export class XmlSignerService {
     try {
       const p12Der = forge.util.decode64(p12Base64.trim());
       const p12Asn1 = forge.asn1.fromDer(p12Der);
-      const p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, pin.trim());
+      let p12: any;
+      try {
+        p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, pin.trim());
+      } catch (macErr) {
+        // Intentar con password vacío o sin verificar MAC para certificados .p12 antiguos de Hacienda
+        try {
+          p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, false, '');
+        } catch {
+          p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, false, pin.trim());
+        }
+      }
 
       // 1. Extraer Certificado X.509
       let certObj: any = null;

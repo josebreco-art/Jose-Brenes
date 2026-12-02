@@ -22,7 +22,8 @@ import {
   Loader2,
   FileSpreadsheet,
   ShieldCheck,
-  UtensilsCrossed
+  UtensilsCrossed,
+  Archive
 } from 'lucide-react';
 import { Sale, Product, UserProfile, CashRegister, CashMovement } from '../types/pos';
 import { CashierBoardTab } from './CashierBoardTab';
@@ -31,6 +32,7 @@ import { EstadoDgtReportTab } from './reports/EstadoDgtReportTab';
 import { CierreCajaReportTab } from './reports/CierreCajaReportTab';
 import { PosApiService } from '../services/api';
 import { getCostaRicaDate } from '../utils/dateUtils';
+import { RangeZipBackupModal } from './RangeZipBackupModal';
 
 interface DashboardScreenProps {
   sales: Sale[];
@@ -79,6 +81,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   const [isClearingData, setIsClearingData] = useState(false);
   const [isBackingUpTotal, setIsBackingUpTotal] = useState(false);
   const [backupResultModal, setBackupResultModal] = useState<any>(null);
+  const [isRangeZipModalOpen, setIsRangeZipModalOpen] = useState(false);
 
   const handleDownloadBackup = () => {
     window.location.href = '/api/backup/export';
@@ -329,6 +332,16 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           >
             <Download className="w-3.5 h-3.5 text-amber-700" />
             <span>Bajar Respaldo</span>
+          </button>
+
+          <button
+            id="btn-open-range-zip-backup-dashboard"
+            onClick={() => setIsRangeZipModalOpen(true)}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-700 hover:bg-amber-600 text-white rounded-xl font-black text-xs transition-colors shadow-xs cursor-pointer"
+            title="Descargar respaldo en ZIP por mes o rango de fechas (ventas, comprobantes, Excel CSV y XMLs) a tu computadora"
+          >
+            <Archive className="w-3.5 h-3.5 text-amber-200" />
+            <span>Respaldo ZIP</span>
           </button>
 
           <button
@@ -783,6 +796,10 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           </div>
         </div>
       )}
+      <RangeZipBackupModal
+        isOpen={isRangeZipModalOpen}
+        onClose={() => setIsRangeZipModalOpen(false)}
+      />
     </div>
   );
 };

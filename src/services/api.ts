@@ -1062,7 +1062,9 @@ export class PosApiService {
     dateMode?: 'saleDate' | 'issueDate';
     paginated?: boolean;
     full?: boolean;
-  }): Promise<{ items: any[]; pagination?: { page: number; limit: number; total: number; totalPages: number; hasPrev: boolean; hasNext: boolean } } | any[]> {
+    all?: boolean;
+  }): Promise<{ items: any[]; pagination?: { page: number; limit: number; total: number; totalPages: number; hasPrev: boolean; hasNext: boolean }; error?: string } | any[]> {
+    let errorMsg: string | undefined;
     try {
       let url = '/api/fiscal/electronic-documents';
       if (params) {
@@ -1078,6 +1080,7 @@ export class PosApiService {
         if (params.dateMode) query.set('dateMode', params.dateMode);
         if (params.paginated) query.set('paginated', 'true');
         if (params.full) query.set('full', 'true');
+        if (params.all) query.set('all', 'true');
         const qs = query.toString();
         if (qs) url += `?${qs}`;
       }
@@ -1086,10 +1089,15 @@ export class PosApiService {
       if (response.ok) {
         return await response.json();
       }
-    } catch (e) {
+      const errBody = await response.json().catch(() => null);
+      errorMsg = errBody?.error || errBody?.message || `Error HTTP ${response.status} al consultar comprobantes`;
+    } catch (e: any) {
       console.warn('Error fetching electronic documents:', e);
+      errorMsg = e?.message || 'Error de conexión al consultar comprobantes electrónicos';
     }
-    return params?.paginated ? { items: [], pagination: { page: 1, limit: 20, total: 0, totalPages: 1, hasPrev: false, hasNext: false } } : [];
+    return params?.paginated
+      ? { items: [], pagination: { page: 1, limit: 20, total: 0, totalPages: 1, hasPrev: false, hasNext: false }, error: errorMsg }
+      : [];
   }
 
   public static async getElectronicDocumentById(id: string): Promise<any | null> {
@@ -1982,5 +1990,38 @@ export class PosApiService {
       throw new Error(err.error || `Error ${res.status} al ejecutar sincronización`);
     }
     return await res.json();
+  }
+
+  public static async downloadRangeZipBackup(params: {
+    month?: string;
+    dateFrom?: string;
+    dateTo?: string;
+  }): Promise<{ filename: string }> {
+    const query = new URLSearchParams();
+    if (params.month) {
+      query.set('month', params.month);
+    } else {
+      if (params.dateFrom) query.set('dateFrom', params.dateFrom);
+      if (params.dateTo) query.set('dateTo', params.dateTo);
+    }
+    const response = await fetch(`/api/backup/range-zip?${query.toString()}`);
+    if (!response.ok) {
+      const err = await response.json().catch(() => null);
+      throw new Error(err?.error || err?.message || `Error HTTP ${response.status} al generar el respaldo ZIP`);
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get('content-disposition') || '';
+    const match = disposition.match(/filename="?([^"]+)"?/i);
+    const filename = match?.[1] || `respaldo_sabor_cervanteno_${params.month || `${params.dateFrom}_a_${params.dateTo}`}.zip`;
+
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    return { filename };
   }
 }

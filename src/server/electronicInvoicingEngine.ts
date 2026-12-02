@@ -117,6 +117,10 @@ export class ElectronicInvoicingEngine {
       useRestaurantServiceLine
     } = params;
 
+    if (!db.isCriticalReady()) {
+      await db.waitForCriticalReady(8000);
+    }
+
     const directConfig = db.getHaciendaDirectConfig();
     const restaurantInfo = db.getRestaurantInfo();
     const productsRegistry = db.getProducts();
@@ -732,9 +736,12 @@ export class ElectronicInvoicingEngine {
     document?: ElectronicDocument;
     raw?: any;
   }> {
-    const doc = db.getElectronicDocumentById(numericKey);
+    if (!db.isCriticalReady()) {
+      await db.waitForCriticalReady(8000);
+    }
+    const doc = await db.getElectronicDocumentByIdAsync(numericKey);
     if (!doc) {
-      return { success: false, status: 'RECHAZADO', message: 'Documento no encontrado localmente' };
+      return { success: false, status: 'RECHAZADO', message: 'Documento no encontrado localmente ni en Firestore' };
     }
 
     const directConfig = db.getHaciendaDirectConfig();
@@ -811,7 +818,7 @@ export class ElectronicInvoicingEngine {
         const emisorTaxId = directConfig.emisorTaxId || restaurantInfo.taxId;
         let xmlToSend =
           doc.xmlGenerated ||
-          db.getXmlForDocument(doc.numericKey) ||
+          (await db.getXmlForDocumentAsync(doc.numericKey)) ||
           HaciendaXmlGenerator.generateDocumentXml(doc);
 
         const activeKeyB64 =
@@ -1052,6 +1059,9 @@ export class ElectronicInvoicingEngine {
    * y transmite comprobantes emitidos en contingencia/offline al restablecerse la conexión.
    */
   public static async reconcilePendingDocuments(): Promise<{ totalChecked: number; accepted: number; rejected: number; stillProcessing: number }> {
+    if (!db.isCriticalReady()) {
+      await db.waitForCriticalReady(8000);
+    }
     const docs = db.getElectronicDocuments();
     const directConfig = db.getHaciendaDirectConfig();
     const restaurantInfo = db.getRestaurantInfo();
@@ -1378,7 +1388,11 @@ export class ElectronicInvoicingEngine {
       terminal = '00001' 
     } = params;
 
-    const originalDoc = db.getElectronicDocumentById(originalDocumentKey);
+    if (!db.isCriticalReady()) {
+      await db.waitForCriticalReady(8000);
+    }
+
+    const originalDoc = await db.getElectronicDocumentByIdAsync(originalDocumentKey);
     if (!originalDoc) {
       return {
         success: false,
@@ -1611,6 +1625,9 @@ export class ElectronicInvoicingEngine {
     total: number;
     processed: Array<{ numericKey: string; consecutive: string; success: boolean; status: HaciendaDocumentStatus; error?: string }>;
   }> {
+    if (!db.isCriticalReady()) {
+      await db.waitForCriticalReady(8000);
+    }
     const results: Array<{ numericKey: string; consecutive: string; success: boolean; status: HaciendaDocumentStatus; error?: string }> = [];
     const directConfig = db.getHaciendaDirectConfig();
     const restaurantInfo = db.getRestaurantInfo();
@@ -1850,12 +1867,11 @@ export class ElectronicInvoicingEngine {
     newDocument?: ElectronicDocument;
     haciendaStatus?: string;
   }> {
-    const { originalNumericKey, reason, receiverOverride } = params;
-    let oldDoc = db.getElectronicDocumentById(originalNumericKey);
-    if (!oldDoc) {
-      const allDocs = db.getElectronicDocuments();
-      oldDoc = allDocs.find(d => d.numericKey === originalNumericKey || d.consecutive === originalNumericKey || d.id === originalNumericKey);
+    if (!db.isCriticalReady()) {
+      await db.waitForCriticalReady(8000);
     }
+    const { originalNumericKey, reason, receiverOverride } = params;
+    const oldDoc = await db.getElectronicDocumentByIdAsync(originalNumericKey);
 
     if (!oldDoc) {
       throw new Error(`No se encontró el comprobante rechazado con clave/identificador "${originalNumericKey}".`);
@@ -1914,7 +1930,7 @@ export class ElectronicInvoicingEngine {
     if (receiverOverride && updatedReceiver) {
       updatedReceiver = { ...updatedReceiver, ...receiverOverride };
     } else if (oldDoc.saleId) {
-      const assocSale = db.getSaleById(oldDoc.saleId);
+      const assocSale = await db.getSaleByIdAsync(oldDoc.saleId);
       const cust = assocSale?.customerId ? db.getCustomerById(assocSale.customerId) : undefined;
       if (cust && updatedReceiver) {
         updatedReceiver.name = cust.name || updatedReceiver.name;
